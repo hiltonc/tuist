@@ -41,7 +41,7 @@ final class CoverageTestSelectionAcceptanceTests: XCTestCase {
             let changes: [(String, (Shop) async throws -> Void)] = [
                 ("A source change", sourceChangeRunsTheTestsThatExecutedIt),
                 ("A test file change", testFileChangeRunsItsSuite),
-                ("A Swift Testing change", swiftTestingTestsRunWithoutEvidence),
+                ("A Swift Testing change", swiftTestingChangeRunsTheTestsThatExecutedIt),
                 ("A merge checkout", mergeCheckoutFindsTheBaselineThroughItsAncestors),
                 ("An app change", appChangeRunsTheUITestsThatLaunchedIt),
                 ("A sharded checkout", shardedCheckoutSelectsLikeAnUnshardedOne),
@@ -68,6 +68,9 @@ final class CoverageTestSelectionAcceptanceTests: XCTestCase {
         XCTAssertTrue(run.ran("DiscountTests/testTenPercentOff"), run.output)
         XCTAssertTrue(run.ran("RoundingTests/testRoundsDownToWholeCents"), run.output)
         XCTAssertFalse(run.ran("MoneyTests/testFormatsDollars"), run.output)
+        // A Swift Testing test skipped on its own, in a module that runs: the trait cancels it.
+        XCTAssertTrue(run.ran("CartTests/discountAppliesToTotal"), run.output)
+        XCTAssertFalse(run.ran("CartTests/totalSumsItems"), run.output)
     }
 
     private func testFileChangeRunsItsSuite(_ shop: Shop) async throws {
@@ -87,8 +90,10 @@ final class CoverageTestSelectionAcceptanceTests: XCTestCase {
         XCTAssertFalse(run.ran("RoundingTests/testRoundsDownToWholeCents"), run.output)
     }
 
-    /// Swift Testing tests record no per-test evidence, so a change their target depends on runs them.
-    private func swiftTestingTestsRunWithoutEvidence(_ shop: Shop) async throws {
+    /// The fixture's Swift Testing suites have TestCoverageAttribution's `.coverageAttribution` trait,
+    /// so their tests record per-test evidence. Nothing in AppTests is selected here, so CartTests is
+    /// skipped with its module; the source change covers a single Swift Testing test the trait cancels.
+    private func swiftTestingChangeRunsTheTestsThatExecutedIt(_ shop: Shop) async throws {
         try shop.git.run("checkout", "-q", "-b", "feature/search")
         try shop.git.edit(
             "Catalog/Sources/Search.swift",
@@ -101,7 +106,7 @@ final class CoverageTestSelectionAcceptanceTests: XCTestCase {
 
         XCTAssertTrue(run.selected, run.output)
         XCTAssertTrue(run.ran("SearchTests/matchesName"), run.output)
-        XCTAssertTrue(run.ran("CartTests/totalSumsItems"), run.output)
+        XCTAssertFalse(run.ran("CartTests/totalSumsItems"), run.output)
         XCTAssertFalse(run.ran("ShopUITests/testShowsCatalog"), run.output)
     }
 
@@ -297,8 +302,9 @@ private struct Shop {
         let options = (selectiveTesting ? [] : ["--no-selective-testing"]) + passthrough
             // Parallel testing boots simulator clones on every run, which costs more than it saves
             // for a fixture this size and, on a busy machine, stalls a launch for minutes or fails
-            // to launch the UI test runner.
-            + (parallelTesting ? [] : ["-parallel-testing-enabled", "NO"])
+            // to launch the UI test runner. A parallel run caps the clones at two: still clones, but
+            // one per core saturates the simulator until its services crash under the UI tests.
+            + (parallelTesting ? ["-maximum-parallel-testing-workers", "2"] : ["-parallel-testing-enabled", "NO"])
         Logger.testingLogHandler.flush()
         if sharded {
             let reference = "acceptance-\(UUID().uuidString.prefix(8))"

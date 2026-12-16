@@ -9,7 +9,6 @@ defmodule TuistWeb.AmpOrbsController do
   alias Tuist.Repo
   alias Tuist.Sandboxes
   alias Tuist.Sandboxes.AmpIntegration
-  alias Tuist.Sandboxes.AmpIntegrations
   alias Tuist.Sandboxes.AmpRuntime
 
   def dispatch(conn, %{"orb_id" => orb_id} = params) do
@@ -19,10 +18,7 @@ defmodule TuistWeb.AmpOrbsController do
          {:ok, attrs} <- job(orb_id, params),
          {:ok, integration_id} <- integration_id(name),
          %AmpIntegration{} = integration <- Repo.get(AmpIntegration, integration_id) do
-      result =
-        AmpIntegrations.with_lock(integration.account_id, fn -> dispatch_bound(integration, name, orb_id, attrs) end)
-
-      respond(conn, result)
+      respond(conn, dispatch_bound(integration, name, orb_id, attrs))
     else
       {:error, :unknown_orb_type} ->
         conn
@@ -45,26 +41,33 @@ defmodule TuistWeb.AmpOrbsController do
     send_resp(conn, :forbidden, "Provider is not authorized")
   end
 
-  defp respond(conn, {:error, :sandbox_concurrency_limit}) do
+  # Final: the account may not create on the Orb type's platform, such as
+  # macOS while only Linux is open, so Amp must not retry the spawn.
+  defp respond(conn, {:error, {:platform_not_enabled, platform}}) do
+    name = if platform == :darwin, do: "macOS", else: "Linux"
+
+    conn
+    |> put_resp_header("x-tuist-orb-refusal", "platform-not-enabled")
+    |> send_resp(:forbidden, "#{name} Orbs are not enabled for this account")
+  end
+
+  # Final for this month: a free account spent the free runner minutes.
+  defp respond(conn, {:error, :allowance_exhausted}) do
+    conn
+    |> put_resp_header("x-tuist-orb-refusal", "allowance-exhausted")
+    |> send_resp(:forbidden, "The account has used its free runner minutes for this month")
+  end
+
+  defp respond(conn, {:error, reason}) when reason in [:sandbox_concurrency_limit, :sandbox_macos_concurrency_limit] do
     conn
     |> put_resp_header("x-tuist-orb-retry", "admission")
     |> send_resp(:too_many_requests, "Account sandbox CPU or memory limit reached")
   end
 
-  # An archive of the account's oldest paused Orb is on its way.
-  defp respond(conn, {:error, :sandbox_disk_limit}) do
+  defp respond(conn, {:error, :sandbox_member_concurrency_limit}) do
     conn
     |> put_resp_header("x-tuist-orb-retry", "admission")
-    |> send_resp(:too_many_requests, "Account sandbox disk limit reached; archiving a paused Orb")
-  end
-
-  # Nothing can be archived (archiving off, the account at its archive
-  # storage cap, or no paused Orb), so waiting is not enough; deleting
-  # Orbs is.
-  defp respond(conn, {:error, :sandbox_limit}) do
-    conn
-    |> put_resp_header("x-tuist-orb-refusal", "sandbox-limit")
-    |> send_resp(:too_many_requests, "Account sandbox disk limit reached")
+    |> send_resp(:too_many_requests, "Running sandboxes per member limit reached")
   end
 
   defp respond(conn, {:error, reason}) when reason in [:locked, :sandbox_account_busy] do
@@ -72,6 +75,17 @@ defmodule TuistWeb.AmpOrbsController do
     |> put_resp_header("x-tuist-orb-retry", "admission")
     |> send_resp(:conflict, "Provider operation already in progress")
   end
+
+  # The Mac that holds a paused macOS Orb can't take it yet.
+  defp respond(conn, {:error, {:host_busy, _why}}), do: respond(conn, {:error, :no_capacity})
+
+  # The node holding the Orb is away, usually its daemon restarting during a
+  # deploy. The command never reached it, so the Orb is unchanged and the
+  # spawn is safe to retry. A disconnect or timeout mid-command stays final.
+  defp respond(conn, {:error, :not_connected}), do: respond(conn, {:error, :no_capacity})
+
+  # The server restarted while the Orb's node made room; the Orb stays paused.
+  defp respond(conn, {:error, :server_draining}), do: respond(conn, {:error, :no_capacity})
 
   defp respond(conn, {:error, :no_capacity}) do
     conn
@@ -86,6 +100,12 @@ defmodule TuistWeb.AmpOrbsController do
     |> send_resp(:service_unavailable, "The Orb paused, but its project snapshot could not be saved")
   end
 
+  defp respond(conn, {:error, :restoring}) do
+    conn
+    |> put_resp_header("x-tuist-orb-refusal", "restoring")
+    |> send_resp(:service_unavailable, "The Orb is still restoring from its archive")
+  end
+
   defp respond(conn, {:error, :orb_type_mismatch}) do
     conn
     |> put_resp_header("x-tuist-orb-refusal", "orb-type-mismatch")
@@ -96,20 +116,24 @@ defmodule TuistWeb.AmpOrbsController do
     send_resp(conn, :service_unavailable, "Orb operation could not complete")
   end
 
-  # Read the binding again under the lock. Lifecycle writes must be visible to nodes.
+  # Only the Orb's own lock (taken by `Sandboxes.dispatch_amp_orb/3`) is held
+  # for the VM operation, which can take minutes (a restore from archive
+  # waits up to 200 s): the account's integration lock would refuse every
+  # other Orb of the account meanwhile. A disconnect that commits while a
+  # spawn is in flight is settled by the reconciler, which pauses the
+  # integration's Orbs.
   defp dispatch_bound(integration, name, orb_id, attrs) do
     account = Repo.get(Account, integration.account_id)
-    current = Repo.get(AmpIntegration, integration.id)
 
     cond do
-      is_nil(account) or is_nil(current) or not current.enabled or AmpRuntime.name(current) != name ->
+      is_nil(account) or not integration.enabled or AmpRuntime.name(integration) != name ->
         {:error, :unauthorized}
 
       attrs.operation == "spawn" and not FeatureFlags.sandboxes_enabled?(account) ->
         {:error, :disabled}
 
       true ->
-        Sandboxes.dispatch_amp_orb(account, orb_id, Map.put(attrs, :amp_integration_id, current.id))
+        Sandboxes.dispatch_amp_orb(account, orb_id, Map.put(attrs, :amp_integration_id, integration.id))
     end
   end
 

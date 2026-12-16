@@ -9,10 +9,6 @@ defmodule AtlasWeb.MCPLive do
   alias Atlas.MCP.ServerConfiguration
   alias Atlas.Users
 
-  # Gmail sends are decided at /approvals, which shows the pinned
-  # draft; here they would only show its digest.
-  @approval_scope [except_server_names: ["gmail"]]
-
   def mount(_params, _session, socket) do
     {:ok,
      socket
@@ -34,24 +30,6 @@ defmodule AtlasWeb.MCPLive do
     socket
     |> assign(:servers, MCP.list_servers(socket.assigns.current_user))
     |> assign(:configuration_ids, Map.new(configurations, &{&1.name, &1.id}))
-    |> assign(:approvals, MCP.list_pending_tool_approvals(socket.assigns.current_user, @approval_scope))
-  end
-
-  def handle_event("decide_approval", %{"id" => id, "decision" => decision}, socket)
-      when decision in ["approved", "rejected"] do
-    socket =
-      case MCP.decide_tool_approval(socket.assigns.current_user, id, decision, @approval_scope) do
-        {:ok, %{status: "approved"}} ->
-          put_flash(socket, :info, gettext("Approved. The agent can now repeat the call once."))
-
-        {:ok, _approval} ->
-          put_flash(socket, :info, gettext("Request rejected."))
-
-        {:error, :not_found} ->
-          put_flash(socket, :error, gettext("This request is no longer pending."))
-      end
-
-    {:noreply, load_servers(socket)}
   end
 
   def handle_event("open_server_modal", _params, %{assigns: %{can_manage?: true}} = socket) do
@@ -377,7 +355,7 @@ defmodule AtlasWeb.MCPLive do
             on_dismiss="close_delete_server_modal"
           >
             <:trigger :let={attrs}><button type="button" hidden {attrs}></button></:trigger>
-            <.line_divider />
+            <.content_divider />
             <.alert
               status="warning"
               type="secondary"
@@ -401,7 +379,7 @@ defmodule AtlasWeb.MCPLive do
                 placeholder={if @deleting_server, do: @deleting_server.name}
               />
             </.form>
-            <.line_divider />
+            <.content_divider />
             <:footer>
               <.modal_footer>
                 <:action>
@@ -425,57 +403,6 @@ defmodule AtlasWeb.MCPLive do
           </.modal>
         </div>
       </div>
-
-      <.card
-        :if={@approvals != []}
-        title={gettext("Approval requests")}
-        icon="lock"
-        data-part="approvals-card"
-      >
-        <.card_section data-part="approvals-section">
-          <div
-            :for={approval <- @approvals}
-            id={"mcp-approval-#{approval.id}"}
-            data-part="approval"
-          >
-            <div data-part="approval-header">
-              <span data-part="approval-tool">{approval.server_name}/{approval.tool_name}</span>
-              <span data-part="approval-meta">
-                {gettext("Requested %{requested}. Expires %{expires}.",
-                  requested: Calendar.strftime(approval.inserted_at, "%H:%M UTC"),
-                  expires: Calendar.strftime(approval.expires_at, "%H:%M UTC")
-                )}
-              </span>
-            </div>
-            <p data-part="approval-hint">
-              {gettext(
-                "An agent asked to run this call with your connection. Approving lets the identical call run once."
-              )}
-            </p>
-            <pre data-part="approval-arguments">{Jason.encode!(approval.arguments, pretty: true)}</pre>
-            <div data-part="approval-actions">
-              <.button
-                id={"mcp-approval-reject-#{approval.id}"}
-                label={gettext("Reject")}
-                variant="secondary"
-                size="medium"
-                phx-click="decide_approval"
-                phx-value-id={approval.id}
-                phx-value-decision="rejected"
-              />
-              <.button
-                id={"mcp-approval-approve-#{approval.id}"}
-                label={gettext("Approve")}
-                variant="primary"
-                size="medium"
-                phx-click="decide_approval"
-                phx-value-id={approval.id}
-                phx-value-decision="approved"
-              />
-            </div>
-          </div>
-        </.card_section>
-      </.card>
 
       <.card title={gettext("Servers")} icon="server" data-part="servers-card">
         <.card_section data-part="servers-table-section">
@@ -501,7 +428,7 @@ defmodule AtlasWeb.MCPLive do
                   label={status_label(entry.status)}
                   color={status_color(entry.status)}
                   style="light-fill"
-                  size="large"
+                  size="medium"
                 />
                 <span :if={entry.session && entry.session.expires_at} data-part="session-expiry">
                   {expires_label(entry.session)}
@@ -521,16 +448,16 @@ defmodule AtlasWeb.MCPLive do
                     icon_only
                   >
                     <:icon><.dots_vertical /></:icon>
-                    <.dropdown_item
+                    <.menu_item
                       :if={entry.server.auth_type == :oauth2}
                       id={"mcp-connect-#{entry.server.name}"}
                       value="connect"
                       href={~p"/mcps/#{entry.server.name}/authorize?return_to=/admin/mcps"}
                       label={action_label(entry.status)}
                     >
-                      <:left_icon><.arrow_right /></:left_icon>
-                    </.dropdown_item>
-                    <.dropdown_item
+                      <:icon><.arrow_right /></:icon>
+                    </.menu_item>
+                    <.menu_item
                       :if={@can_manage? && Map.has_key?(@configuration_ids, entry.server.name)}
                       id={"mcp-edit-#{entry.server.name}"}
                       value="edit"
@@ -538,9 +465,9 @@ defmodule AtlasWeb.MCPLive do
                       phx-value-id={@configuration_ids[entry.server.name]}
                       label={gettext("Edit")}
                     >
-                      <:left_icon><.pencil /></:left_icon>
-                    </.dropdown_item>
-                    <.dropdown_item
+                      <:icon><.pencil /></:icon>
+                    </.menu_item>
+                    <.menu_item
                       :if={@can_manage? && Map.has_key?(@configuration_ids, entry.server.name)}
                       id={"mcp-remove-#{entry.server.name}"}
                       value="delete"
@@ -548,8 +475,8 @@ defmodule AtlasWeb.MCPLive do
                       phx-value-id={@configuration_ids[entry.server.name]}
                       label={gettext("Delete")}
                     >
-                      <:left_icon><.trash /></:left_icon>
-                    </.dropdown_item>
+                      <:icon><.trash /></:icon>
+                    </.menu_item>
                   </.dropdown>
                 </:button>
               </.button_cell>

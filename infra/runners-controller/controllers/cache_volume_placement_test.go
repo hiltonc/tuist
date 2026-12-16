@@ -87,7 +87,7 @@ func TestCreateRunnerPrefersTheHostPickedForItsQueuedJob(t *testing.T) {
 	pool := newPool("macos-ber1-26-1-1", "ghcr.io/tuist/macos:26.1.1", 1)
 	r := macOSReconciler(t, pool, scaling.Signals{Fleet: pool.Name, Queued: 2, PreferredNodes: []string{"b03", "b09"}})
 
-	name, err := r.createRunner(context.Background(), pool, 1)
+	name, err := r.createRunner(context.Background(), pool, 1, "")
 	if err != nil {
 		t.Fatalf("createRunner: %v", err)
 	}
@@ -96,8 +96,8 @@ func TestCreateRunnerPrefersTheHostPickedForItsQueuedJob(t *testing.T) {
 	if got := preferredNodes(pod); len(got) != 1 || got[0] != "b09" {
 		t.Fatalf("preferred nodes = %v, want [b09]", got)
 	}
-	if got := preferredKeys(pod); len(got) != 1 || got[0] != podtemplate.GoldenNodeAffinityKey(pool.Spec.Image) {
-		t.Fatalf("preferred node labels = %v, want only the golden one", got)
+	if got := preferredKeys(pod); len(got) != 2 || got[0] != podtemplate.GoldenNodeAffinityKey(pool.Spec.Image) || got[1] != podtemplate.MacosSandboxSessionsLabel {
+		t.Fatalf("preferred node labels = %v, want the golden and session-free ones", got)
 	}
 }
 
@@ -105,7 +105,7 @@ func TestCreateRunnerAddsNoVolumePreferenceBeyondTheHostsWithRoom(t *testing.T) 
 	pool := newPool("macos-ber1-26-1-1", "ghcr.io/tuist/macos:26.1.1", 1)
 	r := macOSReconciler(t, pool, scaling.Signals{Fleet: pool.Name, Queued: 2, PreferredNodes: []string{"b03"}})
 
-	name, err := r.createRunner(context.Background(), pool, 1)
+	name, err := r.createRunner(context.Background(), pool, 1, "")
 	if err != nil {
 		t.Fatalf("createRunner: %v", err)
 	}
@@ -115,21 +115,48 @@ func TestCreateRunnerAddsNoVolumePreferenceBeyondTheHostsWithRoom(t *testing.T) 
 	}
 }
 
+func TestCreateRunnerUsesRecentDemandOnlyWithoutQueuedPlacement(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		signals  scaling.Signals
+		position int
+		want     string
+	}{
+		{name: "warm spare", signals: scaling.Signals{RecentPreferredNodes: []string{"b03", "b09"}}, position: 1, want: "b09"},
+		{name: "recent room exhausted", signals: scaling.Signals{RecentPreferredNodes: []string{"b03"}}, position: 1},
+		{name: "queue wins", signals: scaling.Signals{Queued: 1, PreferredNodes: []string{"b03"}, RecentPreferredNodes: []string{"b09"}}, want: "b03"},
+		{name: "queued room exhausted", signals: scaling.Signals{Queued: 2, PreferredNodes: []string{"b03"}, RecentPreferredNodes: []string{"b09", "b07"}}, position: 1},
+		{name: "queued with no holder", signals: scaling.Signals{Queued: 1, RecentPreferredNodes: []string{"b09"}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pool := newPool("macos-ber1-26-1-1", "ghcr.io/tuist/macos:26.1.1", 1)
+			r := macOSReconciler(t, pool, tc.signals)
+			name, err := r.createRunner(context.Background(), pool, tc.position, "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := strings.Join(preferredNodes(createdPod(t, r, name)), ","); got != tc.want {
+				t.Fatalf("preferred nodes = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
 func TestCreateRunnerKeepsTheGoldenPreferenceWithoutSignals(t *testing.T) {
 	scheme := mustScheme(t)
 	pool := newPool("macos-ber1-26-1-1", "ghcr.io/tuist/macos:26.1.1", 1)
 	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(pool).Build()
 	r := &RunnerPoolReconciler{Client: c, Scheme: scheme, DispatchURL: "http://dispatch", SignalsClient: scaling.NewClient("http://127.0.0.1:0")}
 
-	name, err := r.createRunner(context.Background(), pool, 0)
+	name, err := r.createRunner(context.Background(), pool, 0, "")
 	if err != nil {
 		t.Fatalf("createRunner: %v", err)
 	}
 
 	pod := createdPod(t, r, name)
 	got := preferredKeys(pod)
-	if len(got) != 1 || got[0] != podtemplate.GoldenNodeAffinityKey(pool.Spec.Image) {
-		t.Fatalf("preferred node labels = %v, want only the golden one", got)
+	if len(got) != 2 || got[0] != podtemplate.GoldenNodeAffinityKey(pool.Spec.Image) || got[1] != podtemplate.MacosSandboxSessionsLabel {
+		t.Fatalf("preferred node labels = %v, want the golden and session-free ones", got)
 	}
 	if nodes := preferredNodes(pod); len(nodes) != 0 {
 		t.Fatalf("preferred nodes = %v, want none", nodes)
@@ -145,7 +172,7 @@ func TestCreateRunnerAddsNoVolumePreferenceToLinuxPods(t *testing.T) {
 		SignalsClient: signalsClientServing(t, scaling.Signals{Fleet: pool.Name, Queued: 1, PreferredNodes: []string{"linux-01"}}),
 	}
 
-	name, err := r.createRunner(context.Background(), pool, 0)
+	name, err := r.createRunner(context.Background(), pool, 0, "")
 	if err != nil {
 		t.Fatalf("createRunner: %v", err)
 	}

@@ -6,7 +6,7 @@ These resources are reconciled by Flux through the Cloudflare operator. Editing 
 
 - `skip-sbfm-api-paths.yaml` skips only the Super Bot Fight Mode phase, not custom firewall rules or rate limits.
 - The guarded GET/HEAD root clause identifies two non-empty path segments without plan-dependent regex. Wildcards match slashes, so the negative deeper-path guard is mandatory. Exclude sockets, authentication, operator routes, empty segments, encoded paths and scanner-shaped paths.
-- Native Jams has exact GET exemptions for `/jams/socket/websocket` and the legacy `/threads/socket/websocket`; Phoenix still authenticates the bearer subprotocol and authorizes subscriptions. Browser sockets and other paths under either socket prefix remain protected.
+- Native Threads has exact GET exemptions for `/threads/socket/websocket` and the legacy `/jams/socket/websocket`; Phoenix still authenticates the bearer subprotocol and authorizes subscriptions. Browser sockets and other paths under either socket prefix remain protected.
 - The edge cannot know project visibility. Private-project authorization and anonymous filtered-root/deep-dashboard challenges stay at the origin. Public default overviews must use bounded read-through caching and meaningful initial HTML; deploy that server behavior before expanding the edge exemption.
 - Signed `/open-graph-images/` URLs must be fetchable without JavaScript. Preserve signature validation and current visibility rechecks in the application. Deploy its origin rate limit (60 requests/minute per requester/route) before activating the image SBFM exemption; the public-page response-header limiter does not cover images.
 - Re-enabling the legacy `public-dashboard-bot-protection` custom rule challenges unverified crawlers again even on cached roots. Its phase is not skipped by this exemption.
@@ -25,6 +25,21 @@ These resources are reconciled by Flux through the Cloudflare operator. Editing 
 - Match complete case-sensitive router shapes using the zone's Business-plan regex support, not broad blog/changelog/newsletter prefixes. Explicit supported locales, dated blog paths and numeric newsletter issues dispatch before account/project scopes. Case variants, encoded separators and dashboard suffixes must not gain a bypass. The pre-existing `/docs/` prefix is outside this marketing expansion.
 - Keep `/globe`, newsletter verification and database-backed project sitemaps outside this exemption. Project sitemap caching requires a separate visibility/SSO-safe design; no-store responses alone do not protect their SQL reads. Deploy BazelShowcase's bounded shared read-through cache before opening dated articles: cached values must not bypass current project/account privacy checks.
 - The rule was created in `read_only`. Activate it in a separate change only after the operator reports the expected proposed create, both updated rate limits reconcile, and the required server behavior is deployed. A local expression evaluator does not establish Cloudflare API validation or live reconciliation.
+
+## Attack-tool fingerprints
+
+- `artex-fingerprints.yaml` challenges only exact ARTEX labels (self-labelled pentest user agents, `/_i<n>_probe_*` and `/nope-<n>` canary paths). Never widen it to bare `probe` user agents: MCP census bots send those to `/mcp` hourly. `norma/0.4` stays origin-alerted, not challenged, because other agents share it and docs are open to agents.
+- The zone's plan has no `log` action, so the rule is `read_only` until an approved change sets `mode: active`. The SBFM skip rules must keep skipping only `http_request_sbfm`, or they would bypass it.
+
+## Bot classification headers
+
+- `bot-classification-headers.yaml` sets `X-Tuist-Known-Bot` and `X-Tuist-Bot-Category` on every tuist.dev request in the `http_request_late_transform` phase. Keep both as `set`, so a client cannot supply its own values, and keep the names in step with `TuistWeb.RemoteIp.cloudflare_bot_category/1`, which trusts them only from a Cloudflare hop.
+- The Business plan exposes `cf.client.bot` and `cf.verified_bot_category`, not the bot score. A scraper that presents as a browser arrives as `false`; Atlas's hourly spike rule handles those.
+
+## Sandbox command bodies
+
+- `skip-managed-waf-sandbox-commands.yaml` skips only `http_request_firewall_managed`, and only for authenticated POSTs to a sandbox's `exec`, `commands` and `commands/:id/stdin`, and POSTs to exactly `/mcp` that carry an `Authorization` header (the MCP sandbox command tools send the same scripts). Those bodies carry arbitrary shell, which the managed command-injection signatures block (`curl` plus URLs answered 403). Keep custom rules, rate limits and SBFM in force there, keep anonymous `/mcp` traffic under the managed rules, and never widen the path to `/api/*`.
+- Security Events confirmed the block came from managed rule "Command Injection - Common Attack Commands" (`64fa151963064ea09fc8a7df851d2f71`). Look up a Ray ID through Atlas's `cloudflare` upstream (see `infra/AGENTS.md`).
 
 ## Validation
 

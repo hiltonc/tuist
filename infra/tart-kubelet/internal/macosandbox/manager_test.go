@@ -4,8 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -20,13 +22,30 @@ type fakeRuntime struct {
 	memory                   map[string]string
 	busy                     bool
 	worker                   WorkerStatus
+	workerEnv                map[string]string
 	saveErr, errorRecovery   error
 	createErr                error
 	saveStarted, saveRelease chan struct{}
-	creates, warms           int
+	shutdowns                int
+	creates, warms, recovers int
+	claimedVolumeGB          int
+	// unflushed fails the guest flush before a pause; archiveStarted, when
+	// set, holds an archive until its context ends.
+	unflushed      bool
+	archiveStarted chan struct{}
 	// Warm VMs boot in the background.
 	mu          sync.Mutex
 	cpuPermille int64
+	snapshots   map[string]protocol.DiskSnapshotInfo
+	// prepare, when set, runs as a restore's PrepareRestore.
+	prepare func(template, tag string) error
+}
+
+func (f *fakeRuntime) PrepareRestore(_ context.Context, template, tag string) error {
+	if f.prepare == nil {
+		return nil
+	}
+	return f.prepare(template, tag)
 }
 
 func (f *fakeRuntime) Create(_ context.Context, r *Record) error {
@@ -46,6 +65,7 @@ func (f *fakeRuntime) Warm(_ context.Context, r *Record) error {
 	defer f.mu.Unlock()
 	f.warms++
 	f.states[r.VMName()] = "warm"
+	r.WorkspaceVolumeGB = r.WorkspaceGB
 	return nil
 }
 func (f *fakeRuntime) Claim(_ context.Context, r *Record) error {
@@ -54,22 +74,25 @@ func (f *fakeRuntime) Claim(_ context.Context, r *Record) error {
 	if f.states[r.VMName()] != "warm" {
 		return errors.New("not warm")
 	}
+	f.claimedVolumeGB = r.WorkspaceVolumeGB
 	delete(f.states, r.VMName())
 	f.states[r.SandboxID] = "running"
 	f.memory[r.SandboxID] = "in-memory-session"
 	return nil
 }
 func (f *fakeRuntime) Resume(_ context.Context, r *Record) error {
+	r.DisksSynced = false
 	if f.states[r.SandboxID] != "paused" && f.states[r.SandboxID] != "evicted" {
 		return errors.New("not paused")
 	}
 	f.states[r.SandboxID] = "running"
 	return nil
 }
-func (f *fakeRuntime) Pause(_ context.Context, r *Record) error {
-	if f.busy {
-		return errors.New("busy")
+func (f *fakeRuntime) Pause(_ context.Context, r *Record, force bool) error {
+	if f.busy && !force {
+		return errGuestBusy
 	}
+	r.DisksSynced = !f.unflushed
 	f.states[r.SandboxID] = "paused"
 	return nil
 }
@@ -85,7 +108,23 @@ func (f *fakeRuntime) Save(ctx context.Context, r *Record) error {
 	if f.saveErr != nil {
 		return f.saveErr
 	}
+	if f.busy && r.State == "running" {
+		return errGuestBusy
+	}
+	if r.State == "running" {
+		r.DisksSynced = !f.unflushed
+	}
 	f.states[r.SandboxID] = "evicted"
+	return nil
+}
+
+// A shut-down VM is stopped like an evicted one, but keeps no checkpoint.
+func (f *fakeRuntime) Shutdown(_ context.Context, r *Record) error {
+	if f.states[r.SandboxID] != "paused" {
+		return errors.New("not paused")
+	}
+	f.states[r.SandboxID] = "evicted"
+	f.shutdowns++
 	return nil
 }
 func (f *fakeRuntime) Delete(_ context.Context, r *Record) error {
@@ -97,6 +136,7 @@ func (f *fakeRuntime) Delete(_ context.Context, r *Record) error {
 	return nil
 }
 func (f *fakeRuntime) Recover(_ context.Context, r *Record) error {
+	f.recovers++
 	if f.errorRecovery != nil {
 		return f.errorRecovery
 	}
@@ -112,17 +152,55 @@ func (f *fakeRuntime) Recover(_ context.Context, r *Record) error {
 	}
 	return nil
 }
+func (f *fakeRuntime) Archive(ctx context.Context, r *Record, _ protocol.ArchiveArgs) (protocol.ArchiveResult, error) {
+	if f.archiveStarted != nil {
+		close(f.archiveStarted)
+		<-ctx.Done()
+		return protocol.ArchiveResult{}, ctx.Err()
+	}
+	return protocol.ArchiveResult{Bytes: 1, SHA256: "sum", DisksSynced: true}, nil
+}
 func (f *fakeRuntime) Busy(context.Context, *Record) (bool, error)      { return f.busy, nil }
 func (f *fakeRuntime) GuestCPU(context.Context, *Record) (int64, error) { return f.cpuPermille, nil }
-func (f *fakeRuntime) Exec(_ context.Context, r *Record, _ protocol.ExecArgs, _ func(protocol.Stream)) (protocol.ExecResult, error) {
+func (f *fakeRuntime) Exec(_ context.Context, r *Record, a protocol.ExecArgs, _ func(protocol.Stream)) (protocol.ExecResult, error) {
 	if f.memory[r.SandboxID] != "in-memory-session" {
 		return protocol.ExecResult{}, errors.New("memory lost")
 	}
 	return protocol.ExecResult{}, nil
 }
-func (f *fakeRuntime) Worker(_ context.Context, r *Record, action string, _ map[string]string) (WorkerStatus, error) {
+
+// Only a fenced VM's disks can be saved.
+func (f *fakeRuntime) SaveDisks(_ context.Context, r *Record, id string) (protocol.DiskSnapshotInfo, error) {
+	if f.states[r.SandboxID] != "evicted" {
+		return protocol.DiskSnapshotInfo{}, errors.New("VM still running")
+	}
+	if f.snapshots == nil {
+		f.snapshots = map[string]protocol.DiskSnapshotInfo{}
+	}
+	f.snapshots[id] = protocol.DiskSnapshotInfo{ID: id, Template: r.Template, WorkspaceGB: r.WorkspaceGB, Bytes: 1}
+	return f.snapshots[id], nil
+}
+func (f *fakeRuntime) DeleteDisks(_ context.Context, id string) error {
+	delete(f.snapshots, id)
+	return nil
+}
+func (f *fakeRuntime) ArchiveDisks(context.Context, protocol.ArchiveDisksArgs) (protocol.ArchiveResult, error) {
+	return protocol.ArchiveResult{}, errors.New("not archived in tests")
+}
+func (f *fakeRuntime) CopyDisks(context.Context, protocol.CopyDisksArgs) (protocol.DiskSnapshotInfo, error) {
+	return protocol.DiskSnapshotInfo{}, errors.New("not copied in tests")
+}
+func (f *fakeRuntime) DiskSnapshots() ([]protocol.DiskSnapshotInfo, error) {
+	out := []protocol.DiskSnapshotInfo{}
+	for _, s := range f.snapshots {
+		out = append(out, s)
+	}
+	return out, nil
+}
+func (f *fakeRuntime) Worker(_ context.Context, r *Record, action string, env map[string]string) (WorkerStatus, error) {
 	if action == "start" {
 		f.worker = WorkerStatus{Running: true, ID: r.WorkerID}
+		f.workerEnv = env
 	}
 	if action == "stop" {
 		f.worker.Running = false
@@ -224,6 +302,59 @@ func TestReportsListASandboxWhileItsCreateWaitsForCapacity(t *testing.T) {
 	}
 }
 
+// A create waits for CI outside the gate, so other work on the host, such
+// as a warm claim's residency hold, does not wait the up to 45 s with it
+// (2026-12-11, ber1 b11). Reconcile meanwhile leaves the create alone.
+func TestOtherWorkRunsWhileACreateWaitsForCapacity(t *testing.T) {
+	m, r, c, a := harness(t)
+	ctx := context.Background()
+	c.onReserve = func() {
+		done := make(chan error, 1)
+		go func() { done <- m.Reconcile(ctx) }()
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Errorf("reconcile during the reservation wait: %v", err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Error("reconcile waited on the create's reservation")
+		}
+	}
+	if err := m.Create(ctx, a); err != nil {
+		t.Fatal(err)
+	}
+	if r.creates != 1 || len(m.Snapshot()) != 1 || m.Snapshot()[0].State != "running" {
+		t.Fatalf("create after a reconcile during its wait: creates=%d %+v", r.creates, m.Snapshot())
+	}
+}
+
+// The server places a create the host refused for capacity again after a
+// short wait, under the same sandbox id and often on the same host. Once CI
+// frees the slot, that create boots instead of failing as a duplicate.
+func TestCreateRefusedForCapacitySucceedsWhenRetriedOnTheSameHost(t *testing.T) {
+	m, r, c, a := harness(t)
+	ctx := context.Background()
+	c.allow = false
+	if err := m.Create(ctx, a); !errors.Is(err, ErrCapacity) {
+		t.Fatalf("refused create: %v", err)
+	}
+	c.allow = true
+	if err := m.Create(ctx, a); err != nil {
+		t.Fatalf("retried create: %v", err)
+	}
+	if r.creates != 1 || len(m.Snapshot()) != 1 || m.Snapshot()[0].State != "running" {
+		t.Fatalf("retried create did not boot: creates=%d %+v", r.creates, m.Snapshot())
+	}
+	// The retried sandbox survives a host restart like any other.
+	recovered := &Manager{Root: m.Root, NodeUID: m.NodeUID, Runtime: r, Capacity: c}
+	if err := recovered.Load(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if s := recovered.Snapshot(); len(s) != 1 || s[0].State != "running" {
+		t.Fatalf("after restart: %+v", s)
+	}
+}
+
 func TestResidencyHoldOutlivesIdleGraceAndCIUntilItsOwnerEndsIt(t *testing.T) {
 	m, r, c, a := harness(t)
 	m.Grace = time.Nanosecond
@@ -231,7 +362,7 @@ func TestResidencyHoldOutlivesIdleGraceAndCIUntilItsOwnerEndsIt(t *testing.T) {
 	if err := m.Create(ctx, a); err != nil {
 		t.Fatal(err)
 	}
-	if err := m.Hold(ctx, a.SandboxID, "amp:amp-thread"); err != nil {
+	if err := m.Hold(ctx, a.SandboxID, "amp:amp-thread", 0); err != nil {
 		t.Fatal(err)
 	}
 	// The hold survives a host restart, CI demand and the idle grace.
@@ -266,7 +397,7 @@ func TestResidencyHoldOutlivesIdleGraceAndCIUntilItsOwnerEndsIt(t *testing.T) {
 		t.Fatal("the pause did not end the hold")
 	}
 	// A new turn resumes the evicted VM; releasing it makes it evictable again.
-	if err := recovered.Hold(ctx, a.SandboxID, "amp:amp-thread"); err != nil || r.states[a.SandboxID] != "running" {
+	if err := recovered.Hold(ctx, a.SandboxID, "amp:amp-thread", 0); err != nil || r.states[a.SandboxID] != "running" {
 		t.Fatal("hold did not resume the sandbox", err)
 	}
 	if err := recovered.Release(a.SandboxID, "amp:amp-thread"); err != nil {
@@ -277,6 +408,72 @@ func TestResidencyHoldOutlivesIdleGraceAndCIUntilItsOwnerEndsIt(t *testing.T) {
 		t.Fatal("a released sandbox stayed resident", err)
 	}
 }
+
+// A running VM already holds its charge, so holds on it, new or renewed, need
+// no grant while CI holds it. A hold nobody renews expires, and the idle VM is
+// checkpointed once its idle grace is up, not when CI asks for the room.
+func TestHoldsOnARunningVMNeedNoGrantAndExpire(t *testing.T) {
+	m, r, c, a := harness(t)
+	m.Grace = time.Minute
+	ctx := context.Background()
+	if err := m.Create(ctx, a); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Hold(ctx, a.SandboxID, "commands", 0); err != nil {
+		t.Fatal(err)
+	}
+	c.allow = false
+	if err := m.Hold(ctx, a.SandboxID, "commands", 100*time.Millisecond); err != nil {
+		t.Fatalf("renewing the current hold needed the grant: %v", err)
+	}
+	if err := m.Hold(ctx, a.SandboxID, "amp:other", 100*time.Millisecond); err != nil {
+		t.Fatalf("a new hold on a running VM needed the grant: %v", err)
+	}
+	if err := m.Reconcile(ctx); err != nil || r.states[a.SandboxID] != "running" {
+		t.Fatal("CI evicted a sandbox under a live hold", err)
+	}
+	time.Sleep(150 * time.Millisecond)
+	if err := m.Reconcile(ctx); err != nil || r.states[a.SandboxID] != "running" {
+		t.Fatal("CI demand evicted an idle VM before its grace was up", err)
+	}
+	m.Grace = time.Nanosecond
+	if err := m.Reconcile(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if r.states[a.SandboxID] != "evicted" || c.held[a.SandboxID] {
+		t.Fatal("an expired hold kept the VM past its idle grace")
+	}
+}
+
+func TestExecHoldsAndLateLeasesDoNotReplaceNewerHolds(t *testing.T) {
+	m, r, _, a := harness(t)
+	m.Grace = time.Nanosecond
+	ctx := context.Background()
+	if err := m.Create(ctx, a); err != nil {
+		t.Fatal(err)
+	}
+	// The exec carries the next command's open hold, decided at 2000; the
+	// previous command's lease, decided at 1000, arrives after it.
+	if _, err := m.Exec(ctx, protocol.ExecArgs{SandboxID: a.SandboxID, Cmd: []string{"true"}, WorkID: "commands", IssuedAtMs: 2000}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.HoldIssued(ctx, a.SandboxID, "commands", 50*time.Millisecond, 1000); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(100 * time.Millisecond)
+	if err := m.Reconcile(ctx); err != nil || r.states[a.SandboxID] != "running" {
+		t.Fatal("a late lease turned the running command's open hold into one that expired", err)
+	}
+	// A newer lease does replace it.
+	if err := m.HoldIssued(ctx, a.SandboxID, "commands", 50*time.Millisecond, 3000); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(100 * time.Millisecond)
+	if err := m.Reconcile(ctx); err != nil || r.states[a.SandboxID] != "evicted" {
+		t.Fatalf("a newer lease did not end on time: %v %s", err, r.states[a.SandboxID])
+	}
+}
+
 func TestGuestCPUIntegratesIntoMonotonicReportedTime(t *testing.T) {
 	m, r, _, a := harness(t)
 	ctx := context.Background()
@@ -298,8 +495,9 @@ func TestGuestCPUIntegratesIntoMonotonicReportedTime(t *testing.T) {
 		t.Fatal("a paused sandbox reported guest CPU")
 	}
 }
-func TestCIRevocationEvictsOnlyIdleAndRetainsFailedFence(t *testing.T) {
+func TestIdleEvictionSparesWorkAndRetainsFailedFence(t *testing.T) {
 	m, r, c, a := harness(t)
+	m.Grace = time.Nanosecond
 	ctx := context.Background()
 	if err := m.Create(ctx, a); err != nil {
 		t.Fatal(err)
@@ -312,7 +510,7 @@ func TestCIRevocationEvictsOnlyIdleAndRetainsFailedFence(t *testing.T) {
 		t.Fatal(err)
 	}
 	if !c.held[a.SandboxID] {
-		t.Fatal("CI interrupted active work")
+		t.Fatal("idle eviction interrupted active work")
 	}
 	r.worker.Running = false
 	r.saveErr = errors.New("checkpoint failed")
@@ -330,7 +528,65 @@ func TestCIRevocationEvictsOnlyIdleAndRetainsFailedFence(t *testing.T) {
 		t.Fatal("successful eviction kept charge")
 	}
 	if err := m.Resume(ctx, a.SandboxID); !errors.Is(err, ErrCapacity) {
-		t.Fatalf("resume admitted while CI queued: %v", err)
+		t.Fatalf("resume admitted while CI holds the grant: %v", err)
+	}
+}
+
+// A guest still running a command refuses idle eviction and pause without
+// changing anything, so the sandbox must stay running, not turn to error.
+func TestBusyGuestStaysRunningThroughIdleEvictionAndPause(t *testing.T) {
+	m, r, c, a := harness(t)
+	m.Grace = time.Nanosecond
+	ctx := context.Background()
+	if err := m.Create(ctx, a); err != nil {
+		t.Fatal(err)
+	}
+	r.busy = true
+	if err := m.Reconcile(ctx); !errors.Is(err, errGuestBusy) {
+		t.Fatalf("idle eviction of a busy guest: %v", err)
+	}
+	if err := m.Pause(ctx, a.SandboxID); !errors.Is(err, errGuestBusy) {
+		t.Fatalf("pause of a busy guest: %v", err)
+	}
+	if s := m.Snapshot()[0]; s.State != "running" || !s.Resident || !c.held[a.SandboxID] {
+		t.Fatalf("a busy guest's refusal changed the sandbox: %+v", s)
+	}
+	r.busy = false
+	if err := m.Reconcile(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if s := m.Snapshot()[0]; s.State != "paused" || s.Resident || c.held[a.SandboxID] {
+		t.Fatalf("eviction after the guest went idle: %+v", s)
+	}
+}
+
+// A guest that keeps reporting work (a leaked exec marker) must not hold its
+// sandbox past its lifetime: a forced pause skips the guest's busy check and
+// the idle eviction then frees the VM's slot.
+func TestForcePauseOverridesABusyGuestButNotHostTrackedWork(t *testing.T) {
+	m, r, c, a := harness(t)
+	m.Grace = time.Nanosecond
+	ctx := context.Background()
+	if err := m.Create(ctx, a); err != nil {
+		t.Fatal(err)
+	}
+	r.busy = true
+	if err := m.Pause(ctx, a.SandboxID); !errors.Is(err, errGuestBusy) {
+		t.Fatalf("plain pause of a busy guest: %v", err)
+	}
+	m.active[a.SandboxID]++
+	if err := m.ForcePause(ctx, a.SandboxID); err == nil {
+		t.Fatal("forced pause ran over an exec the host still tracks")
+	}
+	m.active[a.SandboxID]--
+	if err := m.ForcePause(ctx, a.SandboxID); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Reconcile(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if s := m.Snapshot()[0]; s.State != "paused" || s.Resident || c.held[a.SandboxID] {
+		t.Fatalf("forced pause did not free the slot: %+v", s)
 	}
 }
 
@@ -342,7 +598,7 @@ func TestExecIntoRunningSandboxNeedsNoGrantButResumeDoes(t *testing.T) {
 	if err := m.Create(ctx, a); err != nil {
 		t.Fatal(err)
 	}
-	if err := m.Hold(ctx, a.SandboxID, "commands"); err != nil {
+	if err := m.Hold(ctx, a.SandboxID, "commands", 0); err != nil {
 		t.Fatal(err)
 	}
 	c.allow = false
@@ -391,6 +647,7 @@ func TestReportsAndCILaunchDoNotWaitForCheckpoint(t *testing.T) {
 		t.Fatal(err)
 	}
 	c.allow = false
+	m.Grace = time.Nanosecond
 	r.saveStarted = make(chan struct{})
 	r.saveRelease = make(chan struct{})
 	done := make(chan error, 1)
@@ -416,8 +673,17 @@ func TestRecoveryRefusesWrongOwnerAndNeverFreesUnknownVM(t *testing.T) {
 		t.Fatal(err)
 	}
 	wrong := &Manager{Root: m.Root, NodeUID: "replacement", Runtime: r, Capacity: c}
-	if wrong.Load(ctx) == nil {
+	err := wrong.Load(ctx)
+	if err == nil {
 		t.Fatal("accepted previous Node incarnation")
+	}
+	// The operator has to know which sandbox and which Node to reconcile.
+	if !strings.Contains(err.Error(), a.SandboxID) || !strings.Contains(err.Error(), m.NodeUID) {
+		t.Fatalf("error %q names neither the sandbox nor its Node", err)
+	}
+	guard := &Service{err: err}
+	if _, gerr := guard.LaunchGuard(ctx, "ci"); gerr == nil || !strings.Contains(gerr.Error(), a.SandboxID) {
+		t.Fatalf("launch refused with %v, want the foreign sandbox named", gerr)
 	}
 	r.errorRecovery = errors.New("runtime unreachable")
 	recovered := &Manager{Root: m.Root, NodeUID: m.NodeUID, Runtime: r, Capacity: c}
@@ -426,6 +692,51 @@ func TestRecoveryRefusesWrongOwnerAndNeverFreesUnknownVM(t *testing.T) {
 	}
 	if !c.held[a.SandboxID] || recovered.Snapshot()[0].State != "error" {
 		t.Fatal("unknown VM became free capacity")
+	}
+}
+
+// A VM found with no process and no checkpoint holds no CPU or memory: it
+// gives its slot back once, without being retried every reconcile, and stays
+// listed in error until the server deletes it.
+func TestLostVMReleasesItsReservationOnceUntilDeleted(t *testing.T) {
+	m, r, c, a := harness(t)
+	ctx := context.Background()
+	if err := m.Create(ctx, a); err != nil {
+		t.Fatal(err)
+	}
+	r.errorRecovery = fmt.Errorf("sandbox process lost without a checkpoint; %w", ErrVMLost)
+	c.releaseErr = errors.New("API unavailable")
+	recovered := &Manager{Root: m.Root, NodeUID: m.NodeUID, Runtime: r, Capacity: c}
+	if err := recovered.Load(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if !c.held[a.SandboxID] || !recovered.Snapshot()[0].Resident {
+		t.Fatal("a failed release dropped the reservation")
+	}
+	c.releaseErr = nil
+	if err := recovered.Reconcile(ctx); err != nil {
+		t.Fatal(err)
+	}
+	info := recovered.Snapshot()[0]
+	if c.held[a.SandboxID] || info.Resident || info.State != "error" {
+		t.Fatalf("lost VM kept its slot: held %v, %+v", c.held[a.SandboxID], info)
+	}
+	// The release is journaled, so neither a reconcile nor a restart retries it.
+	again := &Manager{Root: m.Root, NodeUID: m.NodeUID, Runtime: r, Capacity: c}
+	if err := again.Load(ctx); err != nil {
+		t.Fatal(err)
+	}
+	before := r.recovers
+	for i := 0; i < 3; i++ {
+		if err := again.Reconcile(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if r.recovers != before {
+		t.Fatalf("lost VM was recovered %d more times", r.recovers-before)
+	}
+	if err := again.Delete(ctx, a.SandboxID); err != nil || len(again.Snapshot()) != 0 {
+		t.Fatal("lost VM could not be deleted", err)
 	}
 }
 func TestInterruptedDeleteIsRetriedAfterRestart(t *testing.T) {
@@ -543,5 +854,210 @@ func TestEmptyReportIsAnArraySoMissingVMsAreReconciled(t *testing.T) {
 	data, err := json.Marshal(m.Snapshot())
 	if err != nil || string(data) != "[]" {
 		t.Fatalf("missing ownership report: %s %v", data, err)
+	}
+}
+
+// A restore the server stopped waiting for is retried with a newly presigned
+// URL; it is the same archive.
+func TestRetriedRestoreMatchesItsJournalWhateverItsURL(t *testing.T) {
+	m, runtime, _, a := harness(t)
+	ctx := context.Background()
+	a.FromArchive = &protocol.ArchiveSource{URL: "https://store/archive?sig=1", Bytes: 1024, SHA256: "abc"}
+	if err := m.Create(ctx, a); err != nil {
+		t.Fatal(err)
+	}
+	retry := a
+	retry.FromArchive = &protocol.ArchiveSource{URL: "https://store/archive?sig=2", Bytes: 1024, SHA256: "abc"}
+	if err := m.Create(ctx, retry); err != nil || runtime.creates != 1 {
+		t.Fatalf("retried restore not matched: %v, creates %d", err, runtime.creates)
+	}
+	other := a
+	other.FromArchive = &protocol.ArchiveSource{URL: "https://store/archive?sig=1", Bytes: 1024, SHA256: "def"}
+	if m.Create(ctx, other) == nil {
+		t.Fatal("a different archive matched")
+	}
+}
+
+// A restore's image pull runs before the host gate: CI launches need the gate,
+// and on 2026-12-02 a 23-minute pull under it kept CI off ber1 b03.
+func TestRestorePreparesItsImageOutsideTheGate(t *testing.T) {
+	m, runtime, _, a := harness(t)
+	a.TemplateTag = "ghcr.io/tuist/tuist-runner@sha256:" + strings.Repeat("a", 64)
+	a.FromArchive = &protocol.ArchiveSource{URL: "https://store/archive", Bytes: 1024, SHA256: "abc"}
+	var prepared []string
+	runtime.prepare = func(template, tag string) error {
+		if !m.Gate.TryLock() {
+			t.Error("the image was prepared under the host gate")
+		} else {
+			m.Gate.Unlock()
+		}
+		prepared = append(prepared, template+" "+tag)
+		return nil
+	}
+	if err := m.Create(t.Context(), a); err != nil {
+		t.Fatal(err)
+	}
+	if len(prepared) != 1 || prepared[0] != a.Template+" "+a.TemplateTag || runtime.creates != 1 {
+		t.Fatalf("prepared %v, creates %d", prepared, runtime.creates)
+	}
+
+	// A failed preparation reserves and journals nothing.
+	other := a
+	other.SandboxID = uuid.NewString()
+	runtime.prepare = func(string, string) error { return ErrCapacity }
+	if err := m.Create(t.Context(), other); !errors.Is(err, ErrCapacity) || m.records[other.SandboxID] != nil || runtime.creates != 1 {
+		t.Fatalf("failed preparation: %v, creates %d", err, runtime.creates)
+	}
+
+	// A cold create pulls nothing first.
+	cold, coldRuntime, _, coldArgs := harness(t)
+	coldRuntime.prepare = runtime.prepare
+	if err := cold.Create(t.Context(), coldArgs); err != nil {
+		t.Fatalf("cold create: %v", err)
+	}
+}
+
+// A restore pulling its archived image is listed as creating, or the server
+// abandons it 150 seconds in (2026-12-07). The same create sent again after
+// a reconnect waits on that pull rather than starting a second one.
+func TestRestorePullingItsImageIsReportedAndPulledOnce(t *testing.T) {
+	m, runtime, _, a := harness(t)
+	a.TemplateTag = "ghcr.io/tuist/tuist-runner@sha256:" + strings.Repeat("b", 64)
+	a.FromArchive = &protocol.ArchiveSource{URL: "https://store/archive?sig=1", Bytes: 1024, SHA256: "abc"}
+	started, release := make(chan struct{}), make(chan struct{})
+	pulls := 0
+	runtime.prepare = func(string, string) error {
+		pulls++
+		close(started)
+		<-release
+		return nil
+	}
+	first := make(chan error, 1)
+	go func() { first <- m.Create(t.Context(), a) }()
+	<-started
+
+	listed := m.Snapshot()
+	if len(listed) != 1 || listed[0].ID != a.SandboxID || listed[0].State != "creating" {
+		t.Fatalf("restore pulling its image not reported: %+v", listed)
+	}
+
+	resent := a
+	resent.FromArchive = &protocol.ArchiveSource{URL: "https://store/archive?sig=2", Bytes: 1024, SHA256: "abc"}
+	second := make(chan error, 1)
+	go func() { second <- m.Create(t.Context(), resent) }()
+	close(release)
+	if err := <-first; err != nil {
+		t.Fatal(err)
+	}
+	if err := <-second; err != nil {
+		t.Fatalf("resent create: %v", err)
+	}
+	if pulls != 1 || runtime.creates != 1 {
+		t.Fatalf("pulls %d, creates %d", pulls, runtime.creates)
+	}
+	if listed := m.Snapshot(); len(listed) != 1 || listed[0].State != "running" {
+		t.Fatalf("after the restore: %+v", listed)
+	}
+
+	// A failed pull leaves nothing listed.
+	other := a
+	other.SandboxID = uuid.NewString()
+	runtime.prepare = func(string, string) error { return ErrCapacity }
+	if err := m.Create(t.Context(), other); !errors.Is(err, ErrCapacity) {
+		t.Fatalf("failed pull: %v", err)
+	}
+	if listed := m.Snapshot(); len(listed) != 1 {
+		t.Fatalf("failed restore still listed: %+v", listed)
+	}
+}
+
+// A disk snapshot needs a pause that synced the guest's disks and no resume
+// since. Saving evicts a resident VM first, which gives its slot back.
+func TestSaveDisksRequiresSyncedPauseAndEvictsFirst(t *testing.T) {
+	m, r, c, a := harness(t)
+	ctx := t.Context()
+	if err := m.Create(ctx, a); err != nil {
+		t.Fatal(err)
+	}
+	snapshot := uuid.NewString()
+	r.unflushed = true
+	if err := m.Pause(ctx, a.SandboxID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.SaveDisks(ctx, a.SandboxID, snapshot, false); err == nil {
+		t.Fatal("saved the disks of a pause that did not sync them")
+	}
+	if err := m.Resume(ctx, a.SandboxID); err != nil {
+		t.Fatal(err)
+	}
+	r.unflushed = false
+	if err := m.Pause(ctx, a.SandboxID); err != nil {
+		t.Fatal(err)
+	}
+	info, err := m.SaveDisks(ctx, a.SandboxID, snapshot, false)
+	if err != nil || info.ID != snapshot {
+		t.Fatalf("save: %+v %v", info, err)
+	}
+	if rec := m.records[a.SandboxID]; rec.Resident || rec.State != "paused" || c.held[a.SandboxID] {
+		t.Fatalf("saved without giving the slot back: %+v held=%v", rec, c.held)
+	}
+	if got := m.DiskSnapshots(); len(got) != 1 || got[0].ID != snapshot {
+		t.Fatalf("reported snapshots %+v", got)
+	}
+	// A sandbox from the snapshot runs the image it was saved from, and one
+	// from a snapshot the host lacks fails before reserving anything.
+	r.snapshots[snapshot] = protocol.DiskSnapshotInfo{ID: snapshot, Template: "macos", TemplateTag: "image@sha256:old", WorkspaceGB: 10}
+	cloned := a
+	cloned.SandboxID = uuid.NewString()
+	cloned.FromDiskSnapshot = snapshot
+	c.held = map[string]bool{}
+	if err := m.Create(ctx, cloned); err != nil {
+		t.Fatal(err)
+	}
+	if tag := m.records[cloned.SandboxID].TemplateTag; tag != "image@sha256:old" {
+		t.Fatalf("snapshot sandbox reports tag %q", tag)
+	}
+	missing := a
+	missing.SandboxID = uuid.NewString()
+	missing.FromDiskSnapshot = uuid.NewString()
+	if err := m.Create(ctx, missing); !errors.Is(err, errSnapshotNotFound) || m.records[missing.SandboxID] != nil {
+		t.Fatalf("create from a missing snapshot: %v", err)
+	}
+	for range 2 {
+		if err := m.DeleteDisks(ctx, snapshot); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := m.DiskSnapshots(); len(got) != 0 {
+		t.Fatalf("deleted snapshot still reported: %+v", got)
+	}
+}
+
+// A save that asks for a shutdown stops the guest cleanly instead of
+// checkpointing it, gives the slot back, and the sandbox never resumes.
+func TestSaveDisksWithShutdownStopsTheGuestAndRefusesResume(t *testing.T) {
+	m, r, c, a := harness(t)
+	ctx := t.Context()
+	if err := m.Create(ctx, a); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Pause(ctx, a.SandboxID); err != nil {
+		t.Fatal(err)
+	}
+	snapshot := uuid.NewString()
+	if info, err := m.SaveDisks(ctx, a.SandboxID, snapshot, true); err != nil || info.ID != snapshot {
+		t.Fatalf("save: %+v %v", info, err)
+	}
+	if r.shutdowns != 1 {
+		t.Fatalf("saved without shutting the guest down: %d shutdowns", r.shutdowns)
+	}
+	if rec := m.records[a.SandboxID]; rec.Resident || !rec.ShutDown || c.held[a.SandboxID] {
+		t.Fatalf("saved without giving the slot back: %+v held=%v", rec, c.held)
+	}
+	if err := m.Resume(ctx, a.SandboxID); err == nil {
+		t.Fatal("resumed a sandbox whose guest was shut down")
+	}
+	if err := m.Delete(ctx, a.SandboxID); err != nil {
+		t.Fatal(err)
 	}
 }

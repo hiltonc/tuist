@@ -2,6 +2,7 @@ import "../css/fonts.css"
 import "noora/noora.css"
 import "../css/routes/auth.css"
 import "../css/routes/native_links.css"
+import "../css/routes/oauth_consent.css"
 import "../css/layouts/dashboard.css"
 import "../css/layouts/account.css"
 import "../css/routes/demo.css"
@@ -17,6 +18,7 @@ import "../css/routes/finance.css"
 import "../css/routes/accounts.css"
 import "../css/routes/licenses.css"
 import "../css/routes/gtm.css"
+import "../css/routes/acquisition.css"
 import "../css/routes/email.css"
 import "../css/routes/support.css"
 import "../css/routes/support_chat.css"
@@ -40,6 +42,7 @@ import "../css/routes/labels.css"
 import "../css/routes/financings.css"
 import "../css/routes/data_centers.css"
 import "../css/routes/insurance.css"
+import "../css/routes/unverified_inbox_mail.css"
 import "../css/routes/notes.css"
 import "../css/routes/moodboard.css"
 import "../css/routes/tasks.css"
@@ -95,6 +98,9 @@ const embedded = window.self !== window.top
 topbar.config({barColors: {0: "#29d"}, shadowColor: "rgba(0, 0, 0, .3)"})
 window.addEventListener("phx:page-loading-start", _info => {
   if (!embedded) topbar.show(300)
+
+  const mobileNavigationToggle = document.getElementById("mobile-navigation-toggle")
+  if (mobileNavigationToggle) mobileNavigationToggle.checked = false
 })
 window.addEventListener("phx:page-loading-stop", _info => topbar.hide())
 

@@ -108,7 +108,7 @@ defmodule TuistWeb.SandboxesLive do
       sandboxes: Sandboxes.list_sandboxes(account, limit: @recent_count),
       counts: counts,
       total: counts |> Map.values() |> Enum.sum(),
-      usage: Map.put(Concurrency.usage(account.id), :disk_mb, Concurrency.disk_usage_mb(account.id))
+      usage: %{linux: Concurrency.usage(account.id, :linux), macos: Concurrency.usage(account.id, :darwin)}
     )
   end
 
@@ -122,11 +122,12 @@ defmodule TuistWeb.SandboxesLive do
     end
   end
 
-  defp trend_label("last-24-hours"), do: dgettext("dashboard_sandboxes", "since yesterday")
-  defp trend_label("last-7-days"), do: dgettext("dashboard_sandboxes", "since last week")
-  defp trend_label("last-12-months"), do: dgettext("dashboard_sandboxes", "since last year")
-  defp trend_label("custom"), do: dgettext("dashboard_sandboxes", "since last period")
-  defp trend_label(_), do: dgettext("dashboard_sandboxes", "since last month")
+  def trend_label("last-24-hours"), do: dgettext("dashboard_sandboxes", "since yesterday")
+  def trend_label("last-7-days"), do: dgettext("dashboard_sandboxes", "since last week")
+  def trend_label("last-12-months"), do: dgettext("dashboard_sandboxes", "since last year")
+  def trend_label("custom"), do: dgettext("dashboard_sandboxes", "since last period")
+  def trend_label(preset) when preset in [nil, "last-30-days"], do: dgettext("dashboard_sandboxes", "since last month")
+  def trend_label(_), do: dgettext("dashboard_sandboxes", "since last period")
 
   @doc """
   Percentile lines for a duration that not every bucket has, such as setup,
@@ -156,10 +157,10 @@ defmodule TuistWeb.SandboxesLive do
     [
       %{
         id: "vcpus",
-        title: dgettext("dashboard_sandboxes", "vCPUs"),
+        title: dgettext("dashboard_sandboxes", "Linux vCPUs"),
         subtitle:
           dgettext("dashboard_sandboxes", "%{count} of %{limit} in use now",
-            count: usage.vcpus,
+            count: Sandbox.vcpus(round(usage.linux.vcpus * 1000)),
             limit: account.sandbox_vcpus_limit
           ),
         values: concurrency.vcpus,
@@ -168,10 +169,10 @@ defmodule TuistWeb.SandboxesLive do
       },
       %{
         id: "memory",
-        title: dgettext("dashboard_sandboxes", "Memory"),
+        title: dgettext("dashboard_sandboxes", "Linux memory"),
         subtitle:
           dgettext("dashboard_sandboxes", "%{count} of %{limit} in use now",
-            count: gigabytes(usage.memory_mb / 1024),
+            count: gigabytes(usage.linux.memory_mb / 1024),
             limit: gigabytes(account.sandbox_memory_gb_limit)
           ),
         values: concurrency.memory_gb,
@@ -179,16 +180,16 @@ defmodule TuistWeb.SandboxesLive do
         usage_label: dgettext("dashboard_sandboxes", "Peak memory (GB)")
       },
       %{
-        id: "disk",
-        title: dgettext("dashboard_sandboxes", "Disk"),
+        id: "macos-vcpus",
+        title: dgettext("dashboard_sandboxes", "macOS vCPUs"),
         subtitle:
-          dgettext("dashboard_sandboxes", "%{count} of %{limit} on nodes now",
-            count: gigabytes(usage.disk_mb / 1024),
-            limit: gigabytes(account.sandbox_disk_gb_limit)
+          dgettext("dashboard_sandboxes", "%{count} of %{limit} in use now",
+            count: usage.macos.vcpus,
+            limit: account.sandbox_macos_vcpus_limit
           ),
-        values: concurrency.disk_gb,
-        limit: account.sandbox_disk_gb_limit,
-        usage_label: dgettext("dashboard_sandboxes", "Peak disk (GB)")
+        values: concurrency.macos_vcpus,
+        limit: account.sandbox_macos_vcpus_limit,
+        usage_label: dgettext("dashboard_sandboxes", "Peak macOS vCPUs")
       }
     ]
   end
@@ -222,7 +223,9 @@ defmodule TuistWeb.SandboxesLive do
     hourly? = analytics_preset == "last-24-hours"
 
     %{
-      grid: %{left: 34, right: 24, top: 8, bottom: 36},
+      # Noora's charts contain their axis labels, so the label width is already
+      # reserved; any left padding is empty space beside the y axis.
+      grid: %{left: 0, right: 24, top: 8, bottom: 36},
       legend: %{
         left: "left",
         top: "bottom",
@@ -798,6 +801,26 @@ defmodule TuistWeb.SandboxesLive do
         do: {kind, status, message}
   end
 
+  attr :creator, :map, required: true
+
+  def creator_badge_cell(assigns) do
+    ~H"""
+    <.badge_cell
+      label={@creator.name || dgettext("dashboard", "Unknown")}
+      icon={
+        case @creator.source do
+          :matched -> "user"
+          :reported -> "device_laptop"
+          _ -> nil
+        end
+      }
+      color={if @creator.source == :matched, do: "primary", else: "neutral"}
+      style="light-fill"
+      data-actor-source={@creator.source}
+    />
+    """
+  end
+
   attr :id, :string, required: true
   attr :sandboxes, :list, required: true
   attr :account, :map, required: true
@@ -815,15 +838,18 @@ defmodule TuistWeb.SandboxesLive do
     >
       <:col
         :let={sandbox}
-        label={dgettext("dashboard_sandboxes", "Name")}
+        label={dgettext("dashboard_sandboxes", "Instance")}
         patch={@sort_patch && @sort_patch.("name")}
         sort_order={@sort_by == "name" && @sort_order}
       >
-        <.text_cell label={display_name(sandbox)} sublabel={short_id(sandbox.id)} />
+        <.text_cell label={compact_id(display_name(sandbox))} title={display_name(sandbox)} />
       </:col>
       <:col :let={sandbox} label={dgettext("dashboard_sandboxes", "Status")}>
         <% status = status(sandbox) %>
         <.badge_cell label={status.label} color={status.color} style="light-fill" />
+      </:col>
+      <:col :let={sandbox} label={dgettext("dashboard_sandboxes", "Created by")}>
+        <.creator_badge_cell creator={sandbox.creator_actor} />
       </:col>
       <:col :let={sandbox} label={dgettext("dashboard_sandboxes", "vCPUs")}>
         <.text_cell label={to_string(sandbox.vcpus)} />
@@ -864,11 +890,14 @@ defmodule TuistWeb.SandboxesLive do
     """
   end
 
+  def display_name(%Sandbox{name: name}) when is_binary(name), do: name
   def display_name(%Sandbox{amp_orb_id: orb_id}) when is_binary(orb_id), do: orb_id
   def display_name(%Sandbox{anthropic_session_id: session_id}) when is_binary(session_id), do: session_id
-  def display_name(%Sandbox{id: id}), do: short_id(id)
+  def display_name(%Sandbox{id: id}), do: id
 
-  def short_id(id), do: String.slice(id, 0, 8)
+  defp compact_id(id) do
+    if String.length(id) > 24, do: String.slice(id, 0, 8) <> "…" <> String.slice(id, -8, 8), else: id
+  end
 
   def status(%Sandbox{state: :running, residency_work_id: work_id}) when is_binary(work_id),
     do: %{label: dgettext("dashboard_sandboxes", "Active"), color: "success"}

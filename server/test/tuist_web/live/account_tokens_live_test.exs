@@ -171,7 +171,7 @@ defmodule TuistWeb.AccountTokensLiveTest do
     {:ok, lv, _html} = live(conn, ~p"/#{account.name}/settings/tokens")
 
     organization = account |> Repo.preload(:organization) |> Map.fetch!(:organization)
-    {:ok, _role} = Accounts.update_user_role_in_organization(user, organization, :user)
+    {:ok, _role} = Accounts.update_user_role_in_organization(user, organization, :user, enforce_last_admin: false)
 
     html =
       render_submit(lv, "create_account_token", %{
@@ -202,15 +202,16 @@ defmodule TuistWeb.AccountTokensLiveTest do
         project_ids: [project.id]
       )
 
-    {:ok, _lv, html} = live(conn, ~p"/#{account.name}/settings/tokens/#{restricted_token.id}")
+    {:ok, lv, html} = live(conn, ~p"/#{account.name}/settings/tokens/#{restricted_token.id}")
 
     assert html =~ "Tokens · #{account.name} · Tuist"
     assert html =~ "Account token"
     assert html =~ "ios-only"
     assert html =~ account_token_hint(restricted_token)
-    refute html =~ "General"
-    refute html =~ "Integrations"
-    refute html =~ "Authentication"
+    # No settings tabs. The page titles also appear in the search menu's page list.
+    refute has_element?(lv, "a", "General")
+    refute has_element?(lv, "a", "Integrations")
+    refute has_element?(lv, "a", "Authentication")
     assert html =~ "Project access"
     assert html =~ "account-token-permissions-table"
     assert html =~ "account-token-projects-table"
@@ -381,10 +382,13 @@ defmodule TuistWeb.AccountTokensLiveTest do
              "account:cache:write",
              "account:members:read",
              "account:members:write",
+             "account:pulse:write",
              "account:registry:read",
              "account:registry:write",
+             "account:remote_builds:write",
              "account:runners:read",
              "account:runners:write",
+             "account:sandboxes:write",
              "project:admin:read",
              "project:admin:write",
              "project:builds:read",
@@ -467,7 +471,7 @@ defmodule TuistWeb.AccountTokensLiveTest do
     assert html =~ "Revoke old-ci? This action cannot be undone."
     refute html =~ "data-confirm"
     document = Floki.parse_fragment!(html)
-    assert length(Floki.find(document, "#revoke-account-token-modal-portal .noora-line-divider")) == 1
+    assert length(Floki.find(document, "#revoke-account-token-modal-portal .noora-content-divider")) == 1
     assert Floki.find(document, ~s([data-part="revoke-account-token-modal-content"])) != []
 
     assert {:error, {:live_redirect, %{to: redirect_to}}} =
@@ -483,7 +487,7 @@ defmodule TuistWeb.AccountTokensLiveTest do
     {:ok, lv, _html} = live(conn, ~p"/#{account.name}/settings/tokens/#{token.id}")
 
     organization = account |> Repo.preload(:organization) |> Map.fetch!(:organization)
-    {:ok, _role} = Accounts.update_user_role_in_organization(user, organization, :user)
+    {:ok, _role} = Accounts.update_user_role_in_organization(user, organization, :user, enforce_last_admin: false)
 
     render_hook(lv, "revoke_account_token", %{})
 

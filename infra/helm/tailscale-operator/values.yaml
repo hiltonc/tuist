@@ -137,11 +137,9 @@ connector:
     - "100.64.0.0/10"
   # Optional node pinning for the Connector's proxy Pod (rendered as
   # a tailscale ProxyClass). Enable in envs whose subnet router must
-  # be co-located with the workloads it fronts — e.g. staging pins it
-  # to the `kura-scw-fr-par` pool so the Mac mini -> router -> kura
-  # path stays inside Scaleway fr-par instead of hairpinning through
-  # the Hetzner nodes. A tainted pool also needs a matching entry in
-  # `tolerations`, or the router never schedules.
+  # be co-located with the workloads it fronts. A tainted pool also
+  # needs a matching entry in `tolerations`, or the router never
+  # schedules.
   proxyClass:
     enabled: false
     name: tuist-connector
@@ -215,6 +213,14 @@ macminiEgress:
     # Off by default: it widens what these proxies will forward to, so an env
     # with no rack hardware should not carry it.
     acceptRoutes: false
+  # Namespaces whose Pods may not reach the egress proxies (a Cilium
+  # ingressDeny on the proxy Pods): the ones running account workloads, where
+  # a leaked tuist-diag key and certificate would otherwise reach a Mac
+  # mini's sshd without the orb SSH tunnel. Needs Cilium.
+  denyFromNamespaces:
+    - tuist-amp-orbs
+    - tuist-runners
+    - tuist-sandboxes
   # Per-mini ExternalName Services. The standard path is to leave
   # this list empty: the CAPI provider's
   # ScalewayAppleSiliconMachine reconciler materialises one

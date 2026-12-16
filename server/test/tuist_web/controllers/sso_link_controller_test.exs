@@ -70,7 +70,7 @@ defmodule TuistWeb.SSOLinkControllerTest do
     test "sends a signed-out visitor to log in", %{conn: conn} do
       conn = get(conn, ~p"/auth/sso/link")
 
-      assert redirected_to(conn) == ~p"/users/log_in"
+      assert redirected_to(conn) == ~p"/users/log_in?#{%{return_to: "/auth/sso/link"}}"
     end
   end
 
@@ -150,7 +150,8 @@ defmodule TuistWeb.SSOLinkControllerTest do
         Accounts.link_oauth_identity_to_user(owner, %{
           provider: :oauth2,
           id_in_provider: "work-identity",
-          provider_organization_id: @provider_organization_id
+          provider_organization_id: @provider_organization_id,
+          organization_id: organization.id
         })
 
       conn =

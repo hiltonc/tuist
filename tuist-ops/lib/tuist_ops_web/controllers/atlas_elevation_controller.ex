@@ -5,7 +5,7 @@ defmodule TuistOpsWeb.AtlasElevationController do
 
   An agent calls Atlas' `request_cluster_elevation` MCP tool, Atlas
   holds the call until the person it acts for approves that exact call
-  at `/admin/mcps`, and only then calls this endpoint with the person's
+  at `/approvals`, and only then calls this endpoint with the person's
   Atlas email. Atlas authenticates with its projected ServiceAccount
   token (`TuistOps.AtlasIdentity`); this endpoint trusts Atlas for the
   email and the approval, and still requires an engineering tailnet
@@ -17,10 +17,7 @@ defmodule TuistOpsWeb.AtlasElevationController do
   """
   use TuistOpsWeb, :controller
 
-  alias TuistOps.AtlasIdentity
   alias TuistOps.JIT.Approvals
-
-  plug :require_atlas_identity
 
   @env_groups %{
     "canary" => "group:tuist-canary-write",
@@ -67,18 +64,5 @@ defmodule TuistOpsWeb.AtlasElevationController do
 
   defp error(conn, status, message) do
     conn |> put_status(status) |> json(%{error: message})
-  end
-
-  defp require_atlas_identity(conn, _opts) do
-    token =
-      case get_req_header(conn, "authorization") do
-        ["Bearer " <> token | _] -> token
-        _ -> nil
-      end
-
-    case AtlasIdentity.verify(token) do
-      :ok -> conn
-      {:error, _reason} -> conn |> error(:unauthorized, "not authenticated as Atlas") |> halt()
-    end
   end
 end

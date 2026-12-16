@@ -1,6 +1,7 @@
 import Foundation
 import Mockable
 import Path
+import TestCoverageAttribution
 import Testing
 import TuistCore
 import TuistGit
@@ -8,10 +9,12 @@ import TuistServer
 import XcodeGraph
 @testable import TuistKit
 
+@Suite(.coverageAttribution)
 struct TestImpactGraphMapperTests {
     private let gitController = MockGitControlling()
     private let resolveBaselineService = MockResolveTestImpactBaselineServicing()
     private let createRunService = MockCreateTestImpactRunServicing()
+    private let gitHistoryService = MockGitHistoryServicing()
     private let path = try! AbsolutePath(validating: "/repo")
     private let subject = TestImpactGraphMapper(testPlan: nil, schemeName: nil, includedTargets: [], excludedTargets: [])
     private let selector: TestImpactSelector
@@ -25,19 +28,29 @@ struct TestImpactGraphMapperTests {
                 scheme: nil,
                 testPlan: nil,
                 destination: nil,
-                platform: nil
+                platform: nil,
+                coverage: true
             ),
             gitController: gitController,
             resolveBaselineService: resolveBaselineService,
-            createRunService: createRunService
+            createRunService: createRunService,
+            gitHistoryService: gitHistoryService
         )
+        given(gitHistoryService)
+            .sync(gitInfo: .any, workingDirectory: .any, fullHandle: .any, serverURL: .any, coverage: .any)
+            .willReturn(nil)
+        given(gitHistoryService)
+            .storeCommitFiles(
+                sha: .any, parentSHAs: .any, repositoryURL: .any, workingDirectory: .any, fullHandle: .any, serverURL: .any
+            )
+            .willReturn(.unsupported)
         given(gitController).isInGitRepository(workingDirectory: .any).willReturn(true)
         given(gitController).topLevelGitDirectory(workingDirectory: .any).willReturn(path)
         given(gitController).gitInfo(workingDirectory: .any)
             .willReturn(.test(branch: "feature", sha: "head", pullRequestNumber: 7))
         given(gitController).checkedOutCommit(workingDirectory: .any)
             .willReturn(GitCheckedOutCommit(sha: "head", parentSHAs: []))
-        given(gitController).hasUncommittedChanges(workingDirectory: .any).willReturn(false)
+        given(gitController).uncommittedTrackedFiles(workingDirectory: .any).willReturn([])
     }
 
     @Test func leaves_the_graph_alone_without_a_selector() async throws {

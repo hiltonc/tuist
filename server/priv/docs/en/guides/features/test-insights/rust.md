@@ -33,10 +33,20 @@ tuist cargo test authentication
 
 - Passed, failed, and ignored tests from completed test suites.
 - Unit tests, integration tests, and doctests.
-- Whole-suite durations.
+- Whole-suite durations, and each test's duration when Tuist runs the test in a process of its own.
 - Available branch, commit, CI, and runner metadata.
 
 Filtered tests and tests not executed after a failure are never reported as passing. Results appear under **Tests** in the dashboard.
+
+## Continuous integration {#continuous-integration}
+
+Tuist recognizes GitHub Actions, GitLab CI, Bitrise, CircleCI, Buildkite, and Codemagic, and links each run to its CI job. On any other CI system, a run counts as a CI run when the `CI` environment variable is set. Most CI systems set it; set it yourself where they don't, such as on Fly.io Machines. Flaky test detection only compares CI runs.
+
+A job that checks out a commit rather than a branch leaves Git without a branch to name, so its runs have no branch. On the CI systems Tuist recognizes, the branch comes from the provider. Elsewhere, name it with `TUIST_GIT_BRANCH`:
+
+```sh
+CI=true TUIST_GIT_BRANCH=main tuist cargo test --workspace
+```
 
 ## Packages, modules, and test cases {#test-hierarchy}
 
@@ -58,7 +68,7 @@ Doctests run with your usual test command, including `compile_fail`, `should_pan
 tuist cargo test --doc
 ```
 
-Stable libtest reports whole-suite time but not individual test durations. Unavailable timings are excluded from per-case duration histories and duration analytics, while test outcomes still contribute to reliability and run counts.
+Tuist times each test it runs in a process of its own, which it does in test targets that collect code coverage or have tests skipped by quarantine or test selection. Elsewhere, stable libtest reports whole-suite time but not individual test durations. Unavailable timings are excluded from per-case duration histories and duration analytics, while test outcomes still contribute to reliability and run counts.
 
 ## Reporting limits {#reporting-limits}
 
@@ -70,7 +80,7 @@ Tuist streams output while collecting results. This can affect automatic color d
 
 ## Reliability and selection {#reliability-and-selection}
 
-Use <.localized_link href="/guides/features/test-insights/flaky-tests/rust">flaky test detection and quarantine</.localized_link> to investigate unstable tests and mute or skip them. <.localized_link href="/guides/features/test-sharding/rust">Test sharding</.localized_link> distributes whole Cargo targets across CI workers. Coverage ingestion, coverage-based test selection, and build-once distribution are not available for plain Cargo test runs.
+Use <.localized_link href="/guides/features/test-insights/flaky-tests/rust">flaky test detection and quarantine</.localized_link> to investigate unstable tests and mute or skip them. <.localized_link href="/guides/features/test-sharding/rust">Test sharding</.localized_link> distributes whole Cargo targets across CI workers. Turn on <.localized_link href="/guides/features/test-code-coverage/rust">code coverage</.localized_link> to follow the line coverage of your test runs. Coverage-based test selection and build-once distribution are not available for plain Cargo test runs.
 
 ## Troubleshooting {#troubleshooting}
 

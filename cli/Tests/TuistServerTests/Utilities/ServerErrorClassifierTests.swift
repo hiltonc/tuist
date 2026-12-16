@@ -3,8 +3,10 @@ import OpenAPIRuntime
 import Testing
 import TuistHTTP
 
+import TestCoverageAttribution
 @testable import TuistServer
 
+@Suite(.coverageAttribution)
 struct ServerErrorClassifierTests {
     @Test(arguments: [408, 429, 500, 503])
     func discoveryFailuresAreTransient(status: Int) {
@@ -70,6 +72,20 @@ struct ServerErrorClassifierTests {
 
     @Test func unrelatedErrorsAreNotTransient() {
         #expect(!ServerErrorClassifier.isTransient(NSError(domain: "Test", code: 1)))
+    }
+
+    @Test func shardRejectionsAreNotRetryableButStorageFailuresAre() {
+        let rejections: [Error] = [
+            GetShardServiceError.notFound("Not found"),
+            StartShardUploadServiceError.forbidden("Forbidden"),
+            MultipartUploadGenerateURLShardsServiceError.unauthorized("Unauthorized"),
+            MultipartUploadCompleteShardsServiceError.badRequest("Bad request"),
+        ]
+        for rejection in rejections {
+            #expect(!ServerErrorClassifier.isRetryable(rejection))
+        }
+        #expect(ServerErrorClassifier.isRetryable(MultipartUploadCompleteShardsServiceError.unknownError(500)))
+        #expect(ServerErrorClassifier.isRetryable(GetShardServiceError.unknownError(503)))
     }
 
     @Test func permissionAndAuthenticationErrorsAreNotRetryable() {

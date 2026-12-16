@@ -8,7 +8,6 @@ defmodule TuistWeb.RunnerJobLive do
   alias Tuist.Accounts.User
   alias Tuist.Authorization
   alias Tuist.Environment
-  alias Tuist.FeatureFlags
   alias Tuist.Runners.APIJobs
   alias Tuist.Runners.Bitrise
   alias Tuist.Runners.Buildkite
@@ -21,6 +20,7 @@ defmodule TuistWeb.RunnerJobLive do
   alias Tuist.Runners.Jobs
   alias Tuist.Runners.JobSteps
   alias Tuist.Runners.LogFormatter
+  alias Tuist.Runners.RemoteBuilds
   alias Tuist.Utilities.ByteFormatter
   alias Tuist.Utilities.DateFormatter
   alias TuistWeb.Errors.NotFoundError
@@ -47,7 +47,7 @@ defmodule TuistWeb.RunnerJobLive do
         %{assigns: %{selected_account: selected_account, current_user: current_user}} = socket
       ) do
     if Authorization.authorize(:runners_read, current_user, selected_account) != :ok or
-         not FeatureFlags.runners_enabled?(selected_account) do
+         not Environment.runners_available?() do
       raise NotFoundError,
             dgettext(
               "dashboard_runners",
@@ -57,6 +57,14 @@ defmodule TuistWeb.RunnerJobLive do
 
     workflow_run_id = parse_id(workflow_run_id_param)
     workflow_job_id = parse_id(workflow_job_id_param)
+
+    if not RemoteBuilds.job_readable?(current_user, selected_account, workflow_job_id) do
+      raise NotFoundError,
+            dgettext(
+              "dashboard_runners",
+              "The page you are looking for doesn't exist or has been moved."
+            )
+    end
 
     case Jobs.get_for_account(selected_account.id, workflow_job_id) do
       # Mirrors GitHub's 404 on `/actions/runs/<run>/job/<job>` when
@@ -95,6 +103,7 @@ defmodule TuistWeb.RunnerJobLive do
          |> assign(:interactive, interactive_state(selected_account, current_user, job))
          |> assign(:steps, JobSteps.list_for_job(job.workflow_job_id))
          |> assign(:machine_metrics, machine_metrics)
+         |> assign(:out_of_memory, JobMetrics.out_of_memory(machine_metrics))
          |> assign_runner_insights(selected_account, job, buildkite_job || gitlab_job || bitrise_build)
          |> assign(:expanded_steps, MapSet.new())
          |> assign(:step_logs, %{})

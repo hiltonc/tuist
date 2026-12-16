@@ -107,9 +107,10 @@ When `xcodebuild` tests your project without `-resultBundlePath`, the required r
 
 ### Git history {#git-history}
 
-On CI, Tuist also uploads the commit history of the checkout: commit SHAs, their parents, commit dates, and the branch the run and its pull request's base branch were on. No file contents, commit messages, or authors are uploaded. It's what tells Tuist which commits landed on your default branch, for example the ones a merge queue tested. Tuist reads the history the checkout already has, and when the checkout doesn't have the base branch, asks the remote for its latest commit (`git ls-remote`). Outside code coverage, it doesn't fetch history.
+On CI, Tuist also uploads the commit history of the checkout: commit SHAs, their parents, commit dates, and the branch the run and its pull request's base branch were on. No file contents, commit messages, or authors are uploaded. It's what tells Tuist which commits landed on your default branch, for example the ones a merge queue tested. Tuist reads the history the checkout already has, and when the checkout doesn't have the base branch, asks the remote for its latest commit (`git ls-remote`). Outside code coverage, it doesn't fetch history. With code coverage, a shallow checkout is deepened, without file contents, to find where a pull request branched off and to reach the commits Tuist already has, so a commit is never uploaded without the parent it sits on.
 
 | Variable | Effect |
 | --- | --- |
 | `TUIST_GIT_UPLOAD_ENABLED=false` | Doesn't read or upload any Git history. |
 | `TUIST_GIT_UNSHALLOW_ENABLED=false` | Reads only the checkout, without contacting the remote. |
+| `TUIST_GIT_BRANCH=<branch>` | Names the run's branch, ahead of the CI provider's and the checkout's. Set it on CI systems Tuist doesn't recognize that check out a commit rather than a branch, whose runs otherwise have no branch. |

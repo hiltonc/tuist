@@ -3,10 +3,7 @@ defmodule Tuist.Sandboxes.Workers.DispatchWorkItemWorker do
   Holds an acknowledged Managed Agents work item that no node had room for
   and hands it to `Tuist.Sandboxes.Router.dispatch/2` once
   `Tuist.Sandboxes.Capacity.admission/2` lets it through, checking every
-  few seconds. Snoozing does not use up attempts. Each check past the
-  account's disk limit asks to archive a paused Orb to make room
-  (`Tuist.Sandboxes.Capacity.quota/2`), and the item is released at once
-  when nothing can be archived.
+  few seconds. Snoozing does not use up attempts.
 
   The poller acknowledges such an item instead of leaving it queued because
   Anthropic's queue offers an unacknowledged item only three times, five
@@ -26,10 +23,10 @@ defmodule Tuist.Sandboxes.Workers.DispatchWorkItemWorker do
     max_attempts: 3,
     unique: [keys: [:work_id], states: [:available, :scheduled, :executing], period: :infinity]
 
+  alias Tuist.Oban.Run
   alias Tuist.Sandboxes
   alias Tuist.Sandboxes.AgentEnvironment
   alias Tuist.Sandboxes.Anthropic.Client
-  alias Tuist.Sandboxes.Capacity
   alias Tuist.Sandboxes.Router
 
   require Logger
@@ -53,24 +50,19 @@ defmodule Tuist.Sandboxes.Workers.DispatchWorkItemWorker do
   end
 
   @impl Oban.Worker
-  def perform(%Oban.Job{args: %{"agent_environment_id" => agent_environment_id, "item" => item} = args, attempt: attempt}) do
+  def perform(%Oban.Job{args: %{"agent_environment_id" => agent_environment_id, "item" => item} = args} = job) do
     with {:ok, %AgentEnvironment{enabled: true} = agent_environment} <-
            Sandboxes.get_agent_environment_by_id(agent_environment_id),
          {:ok, ciphertext} <- Base.decode64(args["secret"]),
          {:ok, secret} <- Tuist.Vault.decrypt(ciphertext) do
-      dispatch_or_wait(agent_environment, Map.put(item, "secret", secret), args["deadline_ms"], attempt)
+      dispatch_or_wait(agent_environment, Map.put(item, "secret", secret), args["deadline_ms"], Run.number(job))
     else
       _ -> :ok
     end
   end
 
-  defp dispatch_or_wait(
-         agent_environment,
-         %{"id" => work_id, "data" => %{"id" => session_id}} = item,
-         deadline_ms,
-         attempt
-       ) do
-    case Capacity.admission(Router.session_environment(agent_environment, item), session_id) do
+  defp dispatch_or_wait(agent_environment, %{"id" => work_id, "data" => %{"id" => session_id}} = item, deadline_ms, run) do
+    case Router.admission(agent_environment, item) do
       :ok ->
         _ = Router.dispatch(agent_environment, item)
         :ok
@@ -83,18 +75,11 @@ defmodule Tuist.Sandboxes.Workers.DispatchWorkItemWorker do
           reason: inspect(reason)
         ]
 
-        cond do
-          # The account's disk is full and no paused Orb can be archived, so
-          # only a deletion frees room: waiting out the deadline cannot help.
-          reason == :sandbox_limit ->
-            release(agent_environment, work_id, "the account has no sandbox disk left to free", log)
-
-          System.system_time(:millisecond) < deadline_ms ->
-            if rem(attempt, @log_every) == 0, do: Logger.info("sandboxes: work item still waiting for a node", log)
-            {:snooze, @check_seconds}
-
-          true ->
-            release(agent_environment, work_id, "no node had room for it before its deadline", log)
+        if System.system_time(:millisecond) < deadline_ms do
+          if rem(run, @log_every) == 0, do: Logger.info("sandboxes: work item still waiting for a node", log)
+          {:snooze, @check_seconds}
+        else
+          release(agent_environment, work_id, "no node had room for it before its deadline", log)
         end
     end
   end

@@ -9,6 +9,7 @@ import (
 	kurav1 "github.com/tuist/tuist/infra/kura-controller/api/v1alpha1"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -27,6 +28,7 @@ func TestLVMMigrationPreservesDonorAndHonorsGates(t *testing.T) {
 		sourceOrdinal                             int
 		otherLegacy, colocated                    bool
 		thin                                      bool
+		inPlace, sourceNotThin                    bool
 	}{
 		{name: "same class legacy file rebuilds one replica", colocated: true, backing: "file", cycle: backfillCycleComplete, wantDelete: true},
 		{name: "thin migration advances with overhead backed reservation", thin: true, colocated: true, backing: "file", cycle: backfillCycleComplete, wantDelete: true},
@@ -36,12 +38,14 @@ func TestLVMMigrationPreservesDonorAndHonorsGates(t *testing.T) {
 		{name: "backfill in progress holds both copies", backing: "file", cycle: "running"},
 		{name: "operator pause holds both copies", backing: "file", cycle: backfillCycleComplete, paused: true},
 		{name: "single copy holds for a standby", backing: "file", cycle: backfillCycleComplete, single: true},
-		{name: "cross-host legacy claims hold the whole template", backing: "file", cycle: backfillCycleComplete, otherLegacy: true},
+		{name: "cross-host legacy claims move the selected host's replica", backing: "file", cycle: backfillCycleComplete, otherLegacy: true, wantDelete: true},
 		{name: "regional enrollment alone holds legacy claims", backing: "file", cycle: backfillCycleComplete, skipMark: true},
 		{name: "no prepared landing node holds the source", backing: "file", cycle: backfillCycleComplete, noLanding: true},
 		{name: "source must be cordoned", backing: "file", cycle: backfillCycleComplete, uncordoned: true},
 		{name: "multiple sources fail closed", backing: "file", cycle: backfillCycleComplete, multiple: true},
 		{name: "skip unselected ordinal and migrate selected host only", backing: "file", cycle: backfillCycleComplete, sourceOrdinal: 1, wantDelete: true},
+		{name: "in-place source rebuilds onto its own thin capacity", thin: true, backing: "lvm", cycle: backfillCycleComplete, inPlace: true, noLanding: true, wantDelete: true},
+		{name: "in-place source must be thin ready", thin: true, backing: "lvm", cycle: backfillCycleComplete, inPlace: true, noLanding: true, sourceNotThin: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			scheme := runtime.NewScheme()
@@ -62,7 +66,7 @@ func TestLVMMigrationPreservesDonorAndHonorsGates(t *testing.T) {
 			}
 			sts.Spec.VolumeClaimTemplates[0].Spec.StorageClassName = ptr(f.instance.Spec.StorageClassName)
 			sts.Spec.Template.Spec.Containers[0].Resources.Requests[kuraDiskResource] = diskReservation(f.instance)
-			templateHeld := tc.skipMark || tc.noLanding || tc.uncordoned || tc.multiple || tc.otherLegacy
+			templateHeld := tc.skipMark || (tc.noLanding && !tc.inPlace) || tc.uncordoned || tc.multiple || tc.sourceNotThin
 			if templateHeld {
 				delete(sts.Spec.Template.Spec.Containers[0].Resources.Requests, kuraDiskResource)
 				sts.Spec.Template.Spec.Containers[0].Resources.Requests[corev1.ResourceEphemeralStorage] = resource.MustParse("32Gi")
@@ -89,6 +93,16 @@ func TestLVMMigrationPreservesDonorAndHonorsGates(t *testing.T) {
 				node := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: pod.Spec.NodeName}, Spec: corev1.NodeSpec{Unschedulable: !tc.uncordoned}}
 				if !tc.skipMark && (i == tc.sourceOrdinal || tc.multiple) {
 					node.Annotations = map[string]string{lvmMigrationNodeAnnotation: "true"}
+				}
+				if tc.inPlace && i == tc.sourceOrdinal {
+					// A rack site: the source is the only storage node its replica may use.
+					node.Spec.Unschedulable = false
+					node.Annotations[lvmMigrationNodeAnnotation] = lvmMigrationInPlace
+					node.Labels = map[string]string{"node.cluster.x-k8s.io/pool": "kura"}
+					if !tc.sourceNotThin {
+						node.Labels["tuist.dev/kura-thin-ready"] = "true"
+					}
+					node.Status = corev1.NodeStatus{Allocatable: corev1.ResourceList{kuraDiskResource: resource.MustParse("64Gi")}, Conditions: []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionTrue}}}
 				}
 				pv := &corev1.PersistentVolume{ObjectMeta: metav1.ObjectMeta{Name: claim.Spec.VolumeName}, Spec: corev1.PersistentVolumeSpec{PersistentVolumeSource: corev1.PersistentVolumeSource{CSI: &corev1.CSIPersistentVolumeSource{Driver: "kura-volumes.tuist.dev", VolumeHandle: claim.Spec.VolumeName, VolumeAttributes: map[string]string{"backing": tc.backing}}}}}
 				pv.Spec.NodeAffinity = &corev1.VolumeNodeAffinity{Required: &corev1.NodeSelector{NodeSelectorTerms: []corev1.NodeSelectorTerm{{MatchExpressions: []corev1.NodeSelectorRequirement{{Key: encryptedLocalTopologyKey, Operator: corev1.NodeSelectorOpIn, Values: []string{node.Name}}}}}}}
@@ -258,6 +272,10 @@ func TestLVMEnrollmentKeepsReconcilingUnselectedInstances(t *testing.T) {
 	instance.Spec.StorageClassName = encryptedLocalStorageClass
 	instance.Spec.DiskResource = string(kuraDiskResource)
 	instance.Spec.Image = "ghcr.io/tuist/kura:0.5.3"
+	// Neither replica can move while its storage migration holds, so a spread
+	// requested now must not reach the template either: the colocated pod it
+	// rolls would wait Pending beside its sibling's pinned volume.
+	instance.Spec.ReplicaSpreadTopologyKey = corev1.LabelHostname
 	if err := c.Update(ctx, instance); err != nil {
 		t.Fatal(err)
 	}
@@ -287,6 +305,9 @@ func TestLVMEnrollmentKeepsReconcilingUnselectedInstances(t *testing.T) {
 	if !reflect.DeepEqual(got.Spec.VolumeClaimTemplates, legacy.Spec.VolumeClaimTemplates) || !reflect.DeepEqual(got.Spec.Template.Spec.NodeSelector, legacy.Spec.Template.Spec.NodeSelector) {
 		t.Fatal("held template changed its storage placement")
 	}
+	if !reflect.DeepEqual(got.Spec.Template.Spec.Affinity, legacy.Spec.Template.Spec.Affinity) {
+		t.Fatalf("held template changed its replica placement: %+v", got.Spec.Template.Spec.Affinity)
+	}
 	for i := 0; i < 2; i++ {
 		if err := c.Get(ctx, client.ObjectKeyFromObject(f.claim(i, "32Gi")), &corev1.PersistentVolumeClaim{}); err != nil {
 			t.Fatalf("legacy claim %d removed without node selection: %v", i, err)
@@ -301,26 +322,51 @@ func TestLVMEnrollmentKeepsReconcilingUnselectedInstances(t *testing.T) {
 }
 
 func TestLVMEnrollmentKeepsAPartlyMigratedInstanceOnItsResizeHold(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		thin, stranded bool
+	}{
+		{name: "running legacy replica keeps its claim"},
+		{name: "running legacy replica keeps its thin template's claim", thin: true},
+		{name: "legacy replica the thin template cannot place is rebuilt", thin: true, stranded: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			testPartlyMigratedInstance(t, tc.thin, tc.stranded)
+		})
+	}
+}
+
+func testPartlyMigratedInstance(t *testing.T, thin, stranded bool) {
 	ctx := context.Background()
 	scheme := meshTestScheme(t)
 	f := newResizeHoldFixture(100)
 	f.instance.Spec.StorageClassName = encryptedLocalStorageClass
+	if thin {
+		f.instance.Spec.StorageClassName = thinLocalStorageClass
+	}
 	f.instance.Spec.DiskResource = string(kuraDiskResource)
 	sharedSecret := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: sharedSecretsName, Namespace: f.instance.Namespace, ResourceVersion: "1"}}
 	box := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "box", Labels: map[string]string{"node.cluster.x-k8s.io/pool": "kura"}}, Status: corev1.NodeStatus{Conditions: []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionTrue}}}}
-	objects := []client.Object{f.instance, sharedSecret, box}
+	// Prepared capacity exists, so only the replica's own state decides.
+	spare := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "spare", Labels: map[string]string{"node.cluster.x-k8s.io/pool": "kura", "tuist.dev/kura-thin-ready": "true"}}, Status: corev1.NodeStatus{Allocatable: corev1.ResourceList{kuraDiskResource: resource.MustParse("64Gi")}, Conditions: []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionTrue}}}}
+	objects := []client.Object{f.instance, sharedSecret, box, spare, &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: peerTLSSecretName(f.instance), Namespace: f.instance.Namespace}}}
 	statuses := map[string]runtimeStatus{}
 	for i := 0; i < 2; i++ {
 		claim := f.claim(i, "32Gi")
 		claim.Spec.StorageClassName = ptr(encryptedLocalStorageClass)
 		claim.Spec.VolumeName = fmt.Sprintf("pv-%d", i)
 		claim.Status.Phase = corev1.ClaimBound
-		backing := "lvm"
+		attributes := map[string]string{"backing": "lvm"}
+		if thin {
+			claim.Spec.StorageClassName = ptr(thinLocalStorageClass)
+			attributes = map[string]string{"backing": "thin", "layout": "thin-luks-xfs-v1", "capacity_mode": "ceiling-backed-v1"}
+		}
 		if i == 1 {
-			backing = "file"
+			claim.Spec.StorageClassName = ptr(encryptedLocalStorageClass)
+			attributes = map[string]string{"backing": "file"}
 		}
 		pv := &corev1.PersistentVolume{ObjectMeta: metav1.ObjectMeta{Name: claim.Spec.VolumeName}, Spec: corev1.PersistentVolumeSpec{
-			PersistentVolumeSource: corev1.PersistentVolumeSource{CSI: &corev1.CSIPersistentVolumeSource{Driver: "kura-volumes.tuist.dev", VolumeHandle: claim.Spec.VolumeName, VolumeAttributes: map[string]string{"backing": backing}}},
+			PersistentVolumeSource: corev1.PersistentVolumeSource{CSI: &corev1.CSIPersistentVolumeSource{Driver: "kura-volumes.tuist.dev", VolumeHandle: claim.Spec.VolumeName, VolumeAttributes: attributes}},
 			NodeAffinity:           &corev1.VolumeNodeAffinity{Required: &corev1.NodeSelector{NodeSelectorTerms: []corev1.NodeSelectorTerm{{MatchExpressions: []corev1.NodeSelectorRequirement{{Key: encryptedLocalTopologyKey, Operator: corev1.NodeSelectorOpIn, Values: []string{box.Name}}}}}}},
 		}}
 		pod := f.servingPod(i, "100m")
@@ -328,6 +374,13 @@ func TestLVMEnrollmentKeepsAPartlyMigratedInstanceOnItsResizeHold(t *testing.T) 
 		pod.Status.PodIP = fmt.Sprintf("10.0.0.%d", i+1)
 		pod.Labels[appsv1.ControllerRevisionHashLabelKey] = "current"
 		statuses[pod.Name] = runtimeStatus{Ready: true, State: "serving", BackfillInitialCycle: backfillCycleComplete, ConnectionIncarnation: "boot"}
+		if i == 1 && stranded {
+			// Recreated from the moved template, it cannot schedule beside its
+			// legacy claim, and serves nothing.
+			pod.Spec.NodeName = ""
+			pod.Status = corev1.PodStatus{Phase: corev1.PodPending, Conditions: []corev1.PodCondition{{Type: corev1.PodScheduled, Status: corev1.ConditionFalse, Reason: corev1.PodReasonUnschedulable}}}
+			delete(statuses, pod.Name)
+		}
 		objects = append(objects, claim, pv, pod)
 	}
 	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(objects...).WithStatusSubresource(f.instance, &appsv1.StatefulSet{}).Build()
@@ -356,7 +409,11 @@ func TestLVMEnrollmentKeepsAPartlyMigratedInstanceOnItsResizeHold(t *testing.T) 
 	if sts.Spec.UpdateStrategy.Type != appsv1.OnDeleteStatefulSetStrategyType || sts.Annotations[resizeRolloutHoldAnnotation] == "" {
 		t.Fatalf("partly migrated instance released its hold: %+v", sts.Spec.UpdateStrategy)
 	}
-	if err := c.Get(ctx, client.ObjectKeyFromObject(f.claim(1, "32Gi")), &corev1.PersistentVolumeClaim{}); err != nil {
-		t.Fatalf("legacy claim removed without node selection: %v", err)
+	err := c.Get(ctx, client.ObjectKeyFromObject(f.claim(1, "32Gi")), &corev1.PersistentVolumeClaim{})
+	if stranded != apierrors.IsNotFound(err) {
+		t.Fatalf("legacy claim deleted = %v, want %v (err %v)", apierrors.IsNotFound(err), stranded, err)
+	}
+	if err := c.Get(ctx, client.ObjectKeyFromObject(f.claim(0, "32Gi")), &corev1.PersistentVolumeClaim{}); err != nil {
+		t.Fatalf("migrated claim removed: %v", err)
 	}
 }

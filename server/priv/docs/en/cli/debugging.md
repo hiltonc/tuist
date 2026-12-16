@@ -35,6 +35,11 @@ The HAR file records all HTTP requests and responses made during the session, wh
 > Learn more about Tuist's directory organization and how to configure custom directories in the <.localized_link href="/cli/directories">Directories documentation</.localized_link>.
 
 
+> [!TIP]
+> **Raw xcodebuild output**
+>
+> Commands that run `xcodebuild` format its output with xcbeautify. Pass `--verbose` to see the unformatted output. See <.localized_link href="/guides/integrations/continuous-integration#xcodebuild-output-formatting">xcodebuild output formatting</.localized_link>.
+
 By default, the CLI outputs the session path when the execution exits unexpectedly. If it doesn't, you can find the session data in the path mentioned above (i.e., the most recent session directory).
 
 Session directories older than 5 days are automatically cleaned up. Tuist also keeps at most 50 inactive session directories by default, while preserving sessions owned by currently running Tuist processes. In CI environments that run many Tuist commands with the same state directory, you can raise the inactive-session cap with `TUIST_SESSION_MAX_SESSIONS`, for example `TUIST_SESSION_MAX_SESSIONS=200`. Invalid values, zero, and negative values are ignored and Tuist falls back to the default of 50.
@@ -81,6 +86,15 @@ xcodebuild build -scheme YourScheme
 ```
 
 On CI, Tuist writes this log to `~/.local/state/tuist/cas.log` without any configuration.
+
+The Xcode cache connects to the Tuist cache with post-quantum key exchange (X25519MLKEM768), which makes the first TLS message about 1.5 KB. If a firewall or proxy on your network drops that message and the cache cannot connect, turn it off and run `tuist setup cache` again:
+
+```bash
+export TUIST_CAS_CLASSICAL_KEY_EXCHANGE=1
+tuist setup cache
+```
+
+Unset the variable and run `tuist setup cache` again to turn it back on.
 
 ## Tuning network timeouts and retries {#tuning-network-timeouts}
 

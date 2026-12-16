@@ -13,7 +13,7 @@ defmodule TuistWeb.OpsAccountsLiveTest do
 
   setup %{conn: conn} do
     user = AccountsFixtures.user_fixture(preload: [:account])
-    conn = log_in_user(conn, user)
+    conn = log_in_operator(conn, user)
     Mimic.stub(Accounts, :tuist_operator?, fn _ -> true end)
 
     %{conn: conn, user: user}
@@ -29,7 +29,7 @@ defmodule TuistWeb.OpsAccountsLiveTest do
     assert_redirect(view, path, 5_000)
 
     challenged = conn |> recycle() |> get(path)
-    assert redirected_to(challenged) == ~p"/users/log_in"
+    assert redirected_to(challenged) == ~p"/users/log_in?#{%{return_to: path}}"
     assert get_session(challenged, :user_return_to) == path
   end
 

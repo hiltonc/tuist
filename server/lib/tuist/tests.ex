@@ -41,7 +41,9 @@ defmodule Tuist.Tests do
   alias Tuist.Tests.FlakinessEvidence
   alias Tuist.Tests.FlakyTestCase
   alias Tuist.Tests.FlakyTestCaseRun
+  alias Tuist.Tests.LegacySuiteIdentity
   alias Tuist.Tests.QuarantinedTestCase
+  alias Tuist.Tests.RunSelections
   alias Tuist.Tests.StressNewTests
   alias Tuist.Tests.Test
   alias Tuist.Tests.TestCase
@@ -364,6 +366,36 @@ defmodule Tuist.Tests do
 
   def result_bundle_run_ids(%Test{id: id}), do: [id]
 
+  @doc """
+  Every report a sharded run's shards sent, as `%{shard_index, source_test_run_id,
+  status, reported_at}` ordered by shard and time, one per report ID: a shard
+  run again in a CI retry reports, and uploads its result bundle, under a new ID.
+  Reports recorded before `shard_runs.source_test_run_id` existed are left out.
+  """
+  def shard_reports(%{id: id, project_id: project_id} = test) do
+    if is_nil(Map.get(test, :shard_plan_id)), do: [], else: query_shard_reports(id, project_id)
+  end
+
+  defp query_shard_reports(id, project_id) do
+    # ShardRun stores this UUID as a String, and Swift clients historically
+    # supplied uppercase IDs.
+    ids = [String.downcase(id), String.upcase(id)]
+
+    ClickHouseRepo.all(
+      from(sr in ShardRun.query(),
+        where: sr.project_id == ^project_id and sr.test_run_id in ^ids and sr.source_test_run_id != "",
+        group_by: [sr.shard_index, sr.source_test_run_id],
+        order_by: [asc: sr.shard_index, asc: min(sr.inserted_at)],
+        select: %{
+          shard_index: sr.shard_index,
+          source_test_run_id: sr.source_test_run_id,
+          status: fragment("argMax(?, ?)", sr.status, sr.inserted_at),
+          reported_at: max(sr.inserted_at)
+        }
+      )
+    )
+  end
+
   def get_latest_test_by_build_run_id(build_run_id, project_id) do
     query =
       from(t in Test.query(),
@@ -393,7 +425,17 @@ defmodule Tuist.Tests do
   end
 
   def list_test_runs(attrs) do
-    {results, meta} = Tuist.ClickHouseFlop.validate_and_run!(Test.query(), attrs, for: Test)
+    # The `selective_testing` filter reads only the project's selection rows.
+    project_id =
+      attrs
+      |> Map.get(:filters, [])
+      |> Enum.find_value(fn
+        %{field: :project_id, op: :==, value: value} -> value
+        _filter -> nil
+      end)
+
+    {results, meta} =
+      Tuist.ClickHouseFlop.validate_and_run!(Test.query(), attrs, for: Test, extra_opts: [project_id: project_id])
 
     results = Repo.preload(results, [:ran_by_account, :actor_account])
 
@@ -518,7 +560,14 @@ defmodule Tuist.Tests do
   end
 
   def create_test(attrs) do
-    attrs = attrs |> normalize_string_keys() |> Coverage.normalize_attrs() |> FlakinessEvidence.annotate()
+    attrs
+    |> normalize_string_keys()
+    |> Coverage.normalize_attrs()
+    |> FlakinessEvidence.annotate()
+    |> Coverage.Evidence.with_uploaded(&create_normalized_test/1)
+  end
+
+  defp create_normalized_test(attrs) do
     # Unsigned clients cannot manufacture future/ancient storage partitions or
     # recency evidence; their completed reports use the server receipt time.
     attrs =
@@ -529,11 +578,29 @@ defmodule Tuist.Tests do
 
     shard_plan_id = Map.get(attrs, :shard_plan_id)
 
-    if is_nil(shard_plan_id) do
-      create_new_test(attrs)
-    else
-      create_or_update_sharded_test(attrs)
+    result =
+      if is_nil(shard_plan_id) do
+        create_new_test(attrs)
+      else
+        create_or_update_sharded_test(attrs)
+      end
+
+    # A run that coverage-based test selection decided counts the tests it
+    # avoided from its impact run; a run hashing alone selected is recorded
+    # when its command event arrives.
+    with {:ok, %Test{test_impact_run_id: impact_run_id} = test} when not is_nil(impact_run_id) <- result do
+      RunSelections.enqueue(test.project_id, test.id)
     end
+
+    # Only now is everything the commit's fold reads for this run written: the
+    # test case runs were flushed through, and the fold's delay outlasts the
+    # buffers' tick for the rows still buffered (`CommitWorker.enqueue/2`).
+    # A fold scheduled earlier is pushed back to this one's time.
+    with {:ok, test} <- result do
+      Coverage.enqueue_fold(test, Map.get(attrs, :coverage))
+    end
+
+    result
   end
 
   defp normalize_string_keys(%_{} = struct), do: struct
@@ -587,12 +654,24 @@ defmodule Tuist.Tests do
       # default, each ClickHouse server would stamp its own clock, and one that
       # receives the create late would rank it above an update that followed.
       test = %{test | inserted_at: NaiveDateTime.utc_now()}
+
+      # The evidence goes in before the run's row and its test case runs,
+      # which record what was stored of it rather than what the request sent.
+      {evidence_status, evidence_states} = record_evidence(test, attrs, shard_index)
+      test = %{test | coverage_evidence_status: evidence_status}
       test = insert_test_run(test, shard_plan)
+
+      # Declared before the coverage is published: once it is, a fold counts
+      # the run, and waits for these rows (`Coverage.RunInputs`).
+      run_inputs = Coverage.RunInputs.declare(test, shard_index, Map.get(attrs, :coverage))
+      Coverage.RunInputs.written(run_inputs, "test_runs", test.inserted_at, 1)
 
       create_run_errors(test, Map.get(attrs, :run_errors, []))
       StressNewTests.insert_candidates(test, stress_new_tests)
       expected_shards = (shard_plan && shard_plan.shard_count) || 1
       record_coverage_data(test, attrs, coverage, shard_index, expected_shards)
+
+      test_case_runs_at = NaiveDateTime.utc_now()
 
       {_newly_flaky_test_case_ids, test_case_runs} =
         create_test_modules(
@@ -600,10 +679,12 @@ defmodule Tuist.Tests do
           test_modules,
           shard_index,
           shard_plan,
-          Coverage.Evidence.test_states(test.project_id, Map.get(attrs, :coverage_evidence)),
+          evidence_states,
           Map.get(attrs, :run_destinations, [])
         )
 
+      Coverage.RunInputs.written(run_inputs, "test_module_runs", test_case_runs_at, length(test_modules))
+      Coverage.RunInputs.written(run_inputs, "test_case_runs", test_case_runs_at, length(test_case_runs))
       run_test_followups(test, test_case_runs, shard_plan)
 
       if test.status == "failure" and test.submission_auth != "network_trusted",
@@ -636,8 +717,9 @@ defmodule Tuist.Tests do
   # The repository the run's remote names, in the project's account, or 0 when
   # the run reported no remote: a commit is only related to others through
   # the repository's graph.
-  # A run only joins a repository, and only records the files it changed, while
-  # coverage is on for its project: both exist for coverage and test selection.
+  # A run only joins a repository, and only records the files it changed, when
+  # its project has coverage (`Coverage.supported?/1`): both exist for coverage
+  # and test selection.
   # The xcresult processor carries the id the run resolved when it was reported.
   defp repository_id(%{submission_auth: "network_trusted"}), do: 0
 
@@ -645,9 +727,8 @@ defmodule Tuist.Tests do
 
   defp repository_id(attrs) do
     with url when is_binary(url) and url != "" <- Map.get(attrs, :git_remote_url_origin),
-         %Project{account_id: account_id, account: account} = project <-
-           Tuist.Projects.get_project_by_id(Map.get(attrs, :project_id)),
-         true <- Tuist.FeatureFlags.coverage_enabled?(account, project),
+         %Project{account_id: account_id} = project <- Tuist.Projects.get_project_by_id(Map.get(attrs, :project_id)),
+         true <- Coverage.supported?(project),
          id when is_integer(id) <- GitHistory.repository_id(account_id, url) do
       id
     else
@@ -713,12 +794,24 @@ defmodule Tuist.Tests do
     Map.get(destination, key) || Map.get(destination, Atom.to_string(key))
   end
 
+  # The coverage paths the evidence is scoped by: the coverage block's, or,
+  # for a processed bundle whose coverage the client sent on its own request,
+  # the ones the processor read off the bundle's manifest.
+  defp evidence_paths(attrs), do: coverage_paths(Map.get(attrs, :coverage)) || Map.get(attrs, :coverage_paths)
+
+  defp coverage_paths(%{} = coverage), do: Map.get(coverage, :paths) || Map.get(coverage, "paths")
+  defp coverage_paths(_coverage), do: nil
+
   # Coverage and the evidence enrich a run: a failure storing one of them
   # costs that data, not the run's test cases, which are written after them
   # and which a retry with the same id would never add.
   defp record_coverage_data(%{submission_auth: "network_trusted"}, _attrs, _coverage, _shard_index, _expected_shards),
     do: :ok
 
+  # The evidence (`record_evidence/3`) is stored before this: the run's
+  # coverage totals, inline or uploaded, wait for the evidence the shard
+  # stored to reach every replica, and see only what was recorded by then
+  # (`Coverage.Workers.TotalsWorker`).
   defp record_coverage_data(test, attrs, coverage, shard_index, expected_shards) do
     enrich(test, "coverage", fn -> Coverage.publish(test, coverage, shard_index, expected_shards) end)
 
@@ -727,10 +820,24 @@ defmodule Tuist.Tests do
         Coverage.enqueue_publish(test, uploaded, shard_index, expected_shards)
       end)
     end
+  end
 
-    enrich(test, "coverage evidence", fn ->
-      Coverage.Evidence.record(test, Map.get(attrs, :coverage_evidence), shard_index)
-    end)
+  # Stores the shard's evidence and returns what its run and test case runs
+  # record of it (`Coverage.Evidence.stored/3`): a failed insert leaves no
+  # test with evidence of its own. Network-trusted runs store none, as
+  # `record_coverage_data/5` stores no coverage for them.
+  defp record_evidence(%{submission_auth: "network_trusted"} = test, attrs, _shard_index),
+    do: Coverage.Evidence.stored(test.project_id, Map.get(attrs, :coverage_evidence), :ok)
+
+  defp record_evidence(test, attrs, shard_index) do
+    evidence = Map.get(attrs, :coverage_evidence)
+
+    result =
+      enrich(test, "coverage evidence", fn ->
+        Coverage.Evidence.record(test, evidence, shard_index, paths: evidence_paths(attrs))
+      end)
+
+    Coverage.Evidence.stored(test.project_id, evidence, result)
   end
 
   defp run_test_followups(test, test_case_runs, shard_plan) do
@@ -839,7 +946,7 @@ defmodule Tuist.Tests do
 
     attrs =
       attrs
-      |> Map.drop([:coverage, :xcode_coverage, :coverage_evidence])
+      |> Map.drop([:coverage, :xcode_coverage, :coverage_evidence, :coverage_paths])
       |> Map.put(:coverage_enabled, false)
       |> Map.put(:coverage_evidence_status, "")
       |> TestReport.normalize_facts()
@@ -923,6 +1030,9 @@ defmodule Tuist.Tests do
     shard_index = Map.get(attrs, :shard_index)
     shard_status = Map.get(attrs, :status, "success")
     shard_duration = Map.get(attrs, :duration, 0)
+    # The xcresult worker reports under the merged ID and names the upload in
+    # `source_test_run_id`; the CLI's own request reports under the upload's ID.
+    source_test_run_id = Map.get(attrs, :source_test_run_id) || Map.get(attrs, :id)
 
     # `shard_runs` is the only authority on which run a plan's shards report
     # into. The first shard claims that mapping before its run row exists, so a
@@ -939,6 +1049,7 @@ defmodule Tuist.Tests do
         shard_index,
         shard_status,
         shard_duration,
+        source_test_run_id,
         attrs
       )
     end
@@ -966,6 +1077,10 @@ defmodule Tuist.Tests do
           create_new_test(attrs, shard_index, shard_plan)
 
         existing_test ->
+          # Stored before the test case runs, which record what was stored
+          # of it (`record_evidence/3`), as for the first shard.
+          {evidence_status, evidence_states} = record_evidence(existing_test, attrs, shard_index)
+
           # Merged before the test case runs are built, not just before the
           # Test row is rewritten: the runs copy `scheme` and the git fields
           # off this struct, and the shard that first carries parsed metadata
@@ -975,8 +1090,12 @@ defmodule Tuist.Tests do
             |> merge_shard_metadata(attrs)
             |> Map.put(
               :coverage_evidence_status,
-              Coverage.Evidence.merge_status(existing_test.coverage_evidence_status, attrs.coverage_evidence_status)
+              Coverage.Evidence.merge_status(existing_test.coverage_evidence_status, evidence_status)
             )
+
+          # Declared before the shard's coverage is published (`create_new_test/3`).
+          run_inputs = Coverage.RunInputs.declare(merged_test, shard_index, Map.get(attrs, :coverage))
+          test_case_runs_at = NaiveDateTime.utc_now()
 
           {_newly_flaky_test_case_ids, test_case_runs} =
             OpenTelemetry.Tracer.with_span "tests.create_test_modules" do
@@ -985,10 +1104,13 @@ defmodule Tuist.Tests do
                 test_modules,
                 shard_index,
                 shard_plan,
-                Coverage.Evidence.test_states(project_id, Map.get(attrs, :coverage_evidence)),
+                evidence_states,
                 Map.get(attrs, :run_destinations, [])
               )
             end
+
+          Coverage.RunInputs.written(run_inputs, "test_module_runs", test_case_runs_at, length(test_modules))
+          Coverage.RunInputs.written(run_inputs, "test_case_runs", test_case_runs_at, length(test_case_runs))
 
           # Every shard carries its own errors, and only unattributed issues
           # leave the shard's status untouched, so dropping these would erase
@@ -1005,6 +1127,7 @@ defmodule Tuist.Tests do
             shard_index,
             shard_status,
             shard_duration,
+            source_test_run_id,
             attrs
           )
 
@@ -1054,6 +1177,7 @@ defmodule Tuist.Tests do
             |> Map.drop(@test_struct_non_field_keys)
 
           IngestRepo.insert_all(Test, [update_attrs])
+          Coverage.RunInputs.written(run_inputs, "test_runs", updated_test.inserted_at, 1)
 
           if merged_status == "failure" and updated_test.submission_auth != "network_trusted",
             do:
@@ -1084,6 +1208,7 @@ defmodule Tuist.Tests do
           shard_index,
           shard_status,
           shard_duration,
+          source_test_run_id,
           attrs
         )
       end
@@ -1195,7 +1320,7 @@ defmodule Tuist.Tests do
     end
   end
 
-  defp insert_shard_run(plan_id, project_id, test_run_id, shard_index, status, duration, attrs) do
+  defp insert_shard_run(plan_id, project_id, test_run_id, shard_index, status, duration, source_test_run_id, attrs) do
     now = NaiveDateTime.utc_now()
 
     IngestRepo.insert_all(ShardRun, [
@@ -1207,7 +1332,8 @@ defmodule Tuist.Tests do
         status: status,
         duration: duration || 0,
         ran_at: attrs |> Map.get(:ran_at, now) |> shard_run_ran_at(),
-        inserted_at: now
+        inserted_at: now,
+        source_test_run_id: source_test_run_id || ""
       }
     ])
   end
@@ -1255,7 +1381,8 @@ defmodule Tuist.Tests do
   def create_test_cases(project_id, test_case_data_list, existing_test_cases, opts \\ []) do
     test_run_id = Keyword.get(opts, :test_run_id)
     is_ci = Keyword.get(opts, :is_ci, false)
-    record_durations = Keyword.get(opts, :record_durations, true)
+    record_zero_durations = Keyword.get(opts, :record_zero_durations, true)
+    build_system = Keyword.get(opts, :build_system, "xcode")
     now = NaiveDateTime.utc_now()
 
     test_case_ids_with_data =
@@ -1271,7 +1398,7 @@ defmodule Tuist.Tests do
         existing = Map.get(existing_data, id, %{recent_durations: []})
 
         new_durations =
-          if record_durations,
+          if record_zero_durations or data.duration > 0,
             do: Enum.take([data.duration | existing.recent_durations], 50),
             else: existing.recent_durations
 
@@ -1331,6 +1458,17 @@ defmodule Tuist.Tests do
       |> MapSet.new()
 
     Batch.insert_all(TestCase, test_cases)
+
+    # A test case that inherits its legacy ID's ledger already has a history, so it
+    # gets no `first_run` event or `test_case.created` webhook of its own.
+    carried_over =
+      LegacySuiteIdentity.carry_over(
+        project_id,
+        build_system,
+        Enum.filter(test_cases, &MapSet.member?(new_test_case_ids, &1.id))
+      )
+
+    new_test_case_ids = MapSet.difference(new_test_case_ids, carried_over)
 
     test_case_id_map =
       Map.new(test_cases, fn tc ->
@@ -2047,6 +2185,9 @@ defmodule Tuist.Tests do
   # `Tuist.ClickHouse.ArrayInParams`), which must stay below ClickHouse's
   # `http_max_field_value_size` (128 KiB). `query_fun` receives each chunk.
   @uuid_lookup_batch_size 2_000
+  # Commit SHAs bound as one `Array(String)` parameter, kept under ClickHouse's
+  # 128 KiB per-parameter cap even for SHA-256 object names.
+  @landed_sha_batch_size 1_000
 
   defp all_by_uuid_chunks(ids, query_fun) do
     ids
@@ -2426,7 +2567,7 @@ defmodule Tuist.Tests do
 
     mark_test_case_runs_as_flaky(test.project_id, test.git_commit_sha, historical_flaky_runs)
 
-    test_case_data = check_new_test_cases(test_case_data, project)
+    test_case_data = check_new_test_cases(test_case_data, project, test.build_system)
 
     Map.new(test_case_data, fn data ->
       {data.identity_key,
@@ -2580,26 +2721,36 @@ defmodule Tuist.Tests do
 
   # A test case is new until it has run in CI on the default branch, or on a
   # commit the default branch has since reached (a merge queue's, typically).
-  defp check_new_test_cases(test_case_data, %Project{default_branch: default_branch} = project)
+  # A test case in a nested suite is also known under the ID it had before
+  # nested suites were recorded whole (`LegacySuiteIdentity`).
+  defp check_new_test_cases(test_case_data, %Project{default_branch: default_branch} = project, build_system)
        when is_binary(default_branch) and default_branch != "" do
     existing_on_default_branch = get_test_case_ids_with_ci_runs_on_branch(project.id, default_branch)
 
+    test_case_data =
+      Enum.map(test_case_data, fn %{identity_key: {name, module_name, suite_name}} = data ->
+        legacy_id = LegacySuiteIdentity.legacy_test_case_id(project.id, build_system, name, module_name, suite_name)
+        Map.put(data, :known_ids, Enum.reject([data.test_case_id, legacy_id], &is_nil/1))
+      end)
+
     landed =
       test_case_data
-      |> Enum.map(& &1.test_case_id)
+      |> Enum.flat_map(& &1.known_ids)
       |> Enum.reject(&MapSet.member?(existing_on_default_branch, &1))
       |> then(&test_case_ids_landed_on_default_branch(project, default_branch, &1))
 
     Enum.map(test_case_data, fn data ->
+      {known_ids, data} = Map.pop!(data, :known_ids)
+
       is_new =
-        not MapSet.member?(existing_on_default_branch, data.test_case_id) and
-          not MapSet.member?(landed, data.test_case_id)
+        not Enum.any?(known_ids, &(MapSet.member?(existing_on_default_branch, &1) or MapSet.member?(landed, &1)))
 
       Map.put(data, :is_new, is_new)
     end)
   end
 
-  defp check_new_test_cases(test_case_data, _project), do: Enum.map(test_case_data, &Map.put(&1, :is_new, false))
+  defp check_new_test_cases(test_case_data, _project, _build_system),
+    do: Enum.map(test_case_data, &Map.put(&1, :is_new, false))
 
   defp project_default_branch(project_id) do
     project = Tuist.Projects.get_project_by_id(project_id)
@@ -2656,6 +2807,12 @@ defmodule Tuist.Tests do
     end
   end
 
+  # Two narrow reads instead of every `(test case, commit)` pair: a large suite
+  # that CI runs on many pull-request commits has tens of millions of pairs in
+  # the window (37k test cases × ~2,000 commits), and loading them into the
+  # BEAM made xcresult ingestion take 10–30 minutes. The commits the test cases
+  # ran on are few, and the ones the default branch reached fewer still (often
+  # none), so the second read is skipped or bounded by them.
   defp landed_test_case_ids(project, default_branch, test_case_ids) do
     ninety_days_ago = NaiveDateTime.add(NaiveDateTime.utc_now(), -90, :day)
 
@@ -2667,27 +2824,33 @@ defmodule Tuist.Tests do
         select: t.id
       )
 
-    runs =
-      all_by_uuid_chunks(test_case_ids, fn ids ->
-        from(r in TestCaseRun,
-          where: r.project_id == ^project.id,
-          where: fragment("? IN (?)", r.test_case_id, type(^ids, {:array, Ecto.UUID})),
-          where: r.is_ci == true,
-          where: r.ran_at >= ^ninety_days_ago,
-          where: r.git_commit_sha != "",
-          where: r.submission_auth != "network_trusted",
-          where: r.test_run_id not in subquery(network_test_run_ids),
-          distinct: true,
-          select: {r.test_case_id, r.git_commit_sha}
-        )
-      end)
+    runs = fn ids ->
+      from(r in TestCaseRun,
+        where: r.project_id == ^project.id,
+        where: fragment("? IN (?)", r.test_case_id, type(^ids, {:array, Ecto.UUID})),
+        where: r.is_ci == true,
+        where: r.ran_at >= ^ninety_days_ago,
+        where: r.git_commit_sha != "",
+        where: r.submission_auth != "network_trusted",
+        where: r.test_run_id not in subquery(network_test_run_ids)
+      )
+    end
 
-    landed =
-      project.account_id
-      |> GitHistory.default_branch_shas(default_branch, runs |> Enum.map(&elem(&1, 1)) |> Enum.uniq())
-      |> MapSet.new()
+    shas =
+      test_case_ids
+      |> all_by_uuid_chunks(&from(r in runs.(&1), distinct: true, select: r.git_commit_sha))
+      |> Enum.uniq()
 
-    for {test_case_id, sha} <- runs, MapSet.member?(landed, sha), into: MapSet.new(), do: test_case_id
+    project.account_id
+    |> GitHistory.default_branch_shas(default_branch, shas)
+    |> Enum.chunk_every(@landed_sha_batch_size)
+    |> Enum.flat_map(fn landed ->
+      all_by_uuid_chunks(
+        test_case_ids,
+        &from(r in runs.(&1), where: r.git_commit_sha in ^landed, distinct: true, select: r.test_case_id)
+      )
+    end)
+    |> MapSet.new()
   end
 
   @doc """
@@ -2814,7 +2977,10 @@ defmodule Tuist.Tests do
         create_test_cases(test.project_id, test_case_data_list, existing_test_cases,
           test_run_id: test.id,
           is_ci: test.is_ci,
-          record_durations: not (test.scheme == "cargo test" or String.starts_with?(test.scheme || "", "cargo test · "))
+          build_system: test.build_system,
+          # Plain `cargo test` reports 0 for the tests a binary ran whole, which nothing timed.
+          record_zero_durations:
+            not (test.scheme == "cargo test" or String.starts_with?(test.scheme || "", "cargo test · "))
         )
       end
 
@@ -3196,32 +3362,20 @@ defmodule Tuist.Tests do
     base_query =
       case state_filter_mode do
         :joined ->
-          from(test_case in TestCase,
-            hints: ["FINAL"],
-            left_join: test_case_state in subquery(test_case_states_subquery(project_id)),
-            as: :test_case_state,
-            on: test_case.id == test_case_state.test_case_id,
-            where: test_case.project_id == ^project_id
-          )
-
-        :preloaded ->
-          from(test_case in TestCase,
-            hints: ["FINAL"],
-            where: test_case.project_id == ^project_id
-          )
-      end
-
-    base_query =
-      case state_filter_mode do
-        :joined ->
-          Enum.reduce(control_plane_filters, base_query, &apply_joined_control_plane_filter/2)
-
-        :preloaded ->
-          apply_preloaded_control_plane_filters(
+          Enum.reduce(
             control_plane_filters,
-            base_query,
-            resolved_states
+            from(test_case in TestCase,
+              hints: ["FINAL"],
+              left_join: test_case_state in subquery(test_case_states_subquery(project_id)),
+              as: :test_case_state,
+              on: test_case.id == test_case_state.test_case_id,
+              where: test_case.project_id == ^project_id
+            ),
+            &apply_joined_control_plane_filter/2
           )
+
+        :preloaded ->
+          preloaded_base_query(project_id, control_plane_filters, resolved_states)
       end
 
     base_query =
@@ -3253,7 +3407,9 @@ defmodule Tuist.Tests do
     # The duration join is added after the count: the count only needs the
     # filtered `test_cases` rows, and the aggregate scan behind the join would
     # be pure overhead there.
-    total_count = test_cases_count(base_query, flop, query_settings)
+    count_page = fn query, query_opts ->
+      run_test_cases_page(query, flop, query_opts, fn -> test_cases_count(base_query, flop, query_settings) end)
+    end
 
     # Ordering by a duration statistic has to rank every candidate row, so
     # those requests keep the join. Every other request selects the page from
@@ -3274,11 +3430,7 @@ defmodule Tuist.Tests do
           base_query
           |> select_resolved_test_case_state()
           |> select_durations(project_id, joined_duration_fields, is_ci)
-          |> Tuist.ClickHouseFlop.run(flop,
-            for: TestCase,
-            count: total_count,
-            query_opts: [settings: query_settings]
-          )
+          |> count_page.(settings: query_settings)
 
         {select_page_durations(test_cases, project_id, page_duration_fields, is_ci), meta}
 
@@ -3286,11 +3438,7 @@ defmodule Tuist.Tests do
         {test_cases, meta} =
           base_query
           |> select_durations(project_id, joined_duration_fields, is_ci)
-          |> Tuist.ClickHouseFlop.run(flop,
-            for: TestCase,
-            count: total_count,
-            query_opts: [settings: page_query_settings(joined_duration_fields)]
-          )
+          |> count_page.(settings: page_query_settings(joined_duration_fields))
 
         test_cases = select_page_durations(test_cases, project_id, page_duration_fields, is_ci)
 
@@ -3306,6 +3454,26 @@ defmodule Tuist.Tests do
         {test_cases, meta}
     end
   end
+
+  # A page shorter than the page size is the last one, so the rows before it
+  # and on it are the total and the count query can be skipped. Most API
+  # callers fetch a single short page, such as the CLI's quarantined tests.
+  defp run_test_cases_page(query, flop, query_opts, count_fun) do
+    test_cases = Tuist.ClickHouseFlop.all(query, flop, for: TestCase, query_opts: query_opts)
+    total_count = short_page_total_count(flop, test_cases) || count_fun.()
+
+    {test_cases, Tuist.ClickHouseFlop.meta(query, flop, for: TestCase, count: total_count)}
+  end
+
+  defp short_page_total_count(%Flop{first: nil, last: nil} = flop, test_cases) do
+    limit = flop.page_size || flop.limit
+    offset = if flop.page, do: (flop.page - 1) * flop.page_size, else: flop.offset || 0
+    count = length(test_cases)
+
+    if is_integer(limit) and count < limit and (count > 0 or offset == 0), do: offset + count
+  end
+
+  defp short_page_total_count(_flop, _test_cases), do: nil
 
   defp page_query_settings([]), do: []
   defp page_query_settings(_joined_duration_fields), do: @duration_join_settings
@@ -3521,7 +3689,7 @@ defmodule Tuist.Tests do
   # dashboard's option filter, `:==` / `:in` from the API's `state` and
   # `quarantined` params. Anything else matches nothing rather than silently
   # degrading to equality, which would invert the meaning of a negated filter.
-  defp apply_preloaded_control_plane_filters(filters, query, resolved_states) do
+  defp preloaded_base_query(project_id, filters, resolved_states) do
     case control_plane_filter_matchers(filters) do
       {:ok, matchers} ->
         matcher = fn state -> Enum.all?(matchers, & &1.(state)) end
@@ -3536,10 +3704,10 @@ defmodule Tuist.Tests do
             end
           end)
 
-        apply_resolved_state_ids(query, default_matches?, matching_ids, non_matching_ids)
+        resolved_state_ids_query(project_id, default_matches?, matching_ids, non_matching_ids)
 
       :error ->
-        where(query, false)
+        where(final_test_cases_query(project_id), false)
     end
   end
 
@@ -3586,28 +3754,50 @@ defmodule Tuist.Tests do
     end
   end
 
-  defp apply_resolved_state_ids(query, true, _matching_ids, []), do: query
+  defp final_test_cases_query(project_id) do
+    from(test_case in TestCase, hints: ["FINAL"], where: test_case.project_id == ^project_id)
+  end
 
-  defp apply_resolved_state_ids(query, true, _matching_ids, non_matching_ids) do
+  defp resolved_state_ids_query(project_id, true, _matching_ids, []), do: final_test_cases_query(project_id)
+
+  defp resolved_state_ids_query(project_id, true, _matching_ids, non_matching_ids) do
     condition =
       non_matching_ids
       |> Enum.chunk_every(@uuid_lookup_batch_size)
       |> Enum.map(fn ids -> dynamic([test_case], test_case.id not in ^ids) end)
       |> Enum.reduce(fn condition, acc -> dynamic(^acc and ^condition) end)
 
-    where(query, ^condition)
+    where(final_test_cases_query(project_id), ^condition)
   end
 
-  defp apply_resolved_state_ids(query, false, [], _non_matching_ids), do: where(query, false)
+  defp resolved_state_ids_query(project_id, false, [], _non_matching_ids),
+    do: where(final_test_cases_query(project_id), false)
 
-  defp apply_resolved_state_ids(query, false, matching_ids, _non_matching_ids) do
+  # A list of ids hits a granule in nearly every part of the project, so the
+  # `idx_id` bloom filter cannot narrow the scan, and `FINAL` then merges every
+  # column of the project's whole range to keep a handful of rows. Instead,
+  # find each id's latest version from the narrow `(id, inserted_at)` columns
+  # and read the other columns only for those rows. `FINAL` keeps the same
+  # version, so filters and ordering applied on top see the same rows.
+  defp resolved_state_ids_query(project_id, false, matching_ids, _non_matching_ids) do
     condition =
       matching_ids
       |> Enum.chunk_every(@uuid_lookup_batch_size)
       |> Enum.map(fn ids -> dynamic([test_case], test_case.id in ^ids) end)
       |> Enum.reduce(fn condition, acc -> dynamic(^acc or ^condition) end)
 
-    where(query, ^condition)
+    latest_versions =
+      from(test_case in TestCase,
+        where: test_case.project_id == ^project_id,
+        where: ^condition,
+        group_by: test_case.id,
+        select: %{id: test_case.id, latest_inserted_at: max(test_case.inserted_at)}
+      )
+
+    from(test_case in TestCase,
+      where: test_case.project_id == ^project_id,
+      where: fragment("(?, ?) IN ?", test_case.id, test_case.inserted_at, subquery(latest_versions))
+    )
   end
 
   defp apply_joined_control_plane_filter(filter, query) do
@@ -4403,8 +4593,8 @@ defmodule Tuist.Tests do
       corrections
       |> Enum.group_by(&{&1.project_id, &1.git_commit_sha})
       |> Enum.flat_map(fn {{project_id, git_commit_sha}, grouped_corrections} ->
-        latest_flaky_states =
-          latest_test_case_run_flaky_states(
+        latest_states =
+          latest_test_case_run_states(
             project_id,
             git_commit_sha,
             grouped_corrections
@@ -4412,12 +4602,12 @@ defmodule Tuist.Tests do
 
         {already_applied, corrections_to_insert} =
           Enum.split_with(grouped_corrections, fn correction ->
-            Map.get(latest_flaky_states, correction.test_case_run_id) == true
+            match?({true, _test_run_id}, Map.get(latest_states, correction.test_case_run_id))
           end)
 
         corrections_to_insert =
           Enum.filter(corrections_to_insert, fn correction ->
-            Map.get(latest_flaky_states, correction.test_case_run_id) == false
+            match?({false, _test_run_id}, Map.get(latest_states, correction.test_case_run_id))
           end)
 
         insert_test_case_run_flaky_corrections(
@@ -4426,7 +4616,12 @@ defmodule Tuist.Tests do
           corrections_to_insert
         )
 
-        mark_legacy_test_runs_as_flaky(already_applied ++ corrections_to_insert)
+        (already_applied ++ corrections_to_insert)
+        |> Enum.map(fn correction ->
+          {_is_flaky, test_run_id} = Map.fetch!(latest_states, correction.test_case_run_id)
+          test_run_id
+        end)
+        |> mark_legacy_test_runs_as_flaky()
 
         if corrections_to_insert != [] do
           report_test_case_run_multiplicity(project_id, git_commit_sha, corrections_to_insert)
@@ -4455,17 +4650,8 @@ defmodule Tuist.Tests do
   # after a buffered create with the same version.
   defp mark_legacy_test_runs_as_flaky([]), do: :ok
 
-  defp mark_legacy_test_runs_as_flaky(corrections) do
-    test_case_run_ids = Enum.map(corrections, & &1.test_case_run_id)
-
-    test_run_ids =
-      from(tcr in TestCaseRun.query(),
-        hints: ["FINAL"],
-        where: tcr.id in ^test_case_run_ids,
-        select: tcr.test_run_id
-      )
-      |> ClickHouseRepo.all()
-      |> Enum.uniq()
+  defp mark_legacy_test_runs_as_flaky(test_run_ids) do
+    test_run_ids = Enum.uniq(test_run_ids)
 
     parents =
       ClickHouseRepo.all(
@@ -4531,7 +4717,10 @@ defmodule Tuist.Tests do
     end)
   end
 
-  defp latest_test_case_run_flaky_states(project_id, git_commit_sha, corrections) do
+  # Returns `%{test_case_run_id => {is_flaky, test_run_id}}`. The parent ID is
+  # read here, inside the `(project_id, test_case_id)` sort-key range, because
+  # looking case runs up by `id` alone scans the whole table.
+  defp latest_test_case_run_states(project_id, git_commit_sha, corrections) do
     test_case_ids = corrections |> Enum.map(& &1.test_case_id) |> Enum.uniq()
     test_case_run_ids = Enum.map(corrections, & &1.test_case_run_id)
 
@@ -4540,14 +4729,15 @@ defmodule Tuist.Tests do
       where: tcr.test_case_id in ^test_case_ids,
       where: tcr.git_commit_sha == ^git_commit_sha,
       where: tcr.id in ^test_case_run_ids,
-      group_by: tcr.id,
+      group_by: [tcr.id, tcr.test_run_id],
       select: {
         tcr.id,
-        fragment("argMax(?, ?)", tcr.is_flaky, tcr.inserted_at)
+        fragment("argMax(?, ?)", tcr.is_flaky, tcr.inserted_at),
+        tcr.test_run_id
       }
     )
     |> ClickHouseRepo.all(settings: @flaky_correction_lookup_settings)
-    |> Map.new()
+    |> Map.new(fn {id, is_flaky, test_run_id} -> {id, {is_flaky, test_run_id}} end)
   end
 
   defp insert_test_case_run_flaky_corrections(_project_id, _git_commit_sha, []), do: :ok
@@ -5238,10 +5428,18 @@ defmodule Tuist.Tests do
       |> all_by_uuid_chunks(fn ids -> from(sp in Tuist.Shards.ShardPlan, where: sp.id in ^ids) end)
       |> Map.new(&{&1.id, &1})
 
+    # A shard whose latest status is still `processing` has not reported, as
+    # `merged_shard_status/3` counts it. Leaving it out of the failures would
+    # let the next shard report merge the reaped run back to `in_progress`.
     reported =
       test_run_ids
       |> all_by_uuid_chunks(fn ids ->
-        from(sr in ShardRun, where: sr.test_run_id in ^ids, select: {sr.test_run_id, sr.shard_index})
+        from(sr in ShardRun,
+          where: sr.test_run_id in ^ids,
+          group_by: [sr.test_run_id, sr.shard_index],
+          having: fragment("argMax(?, ?) != 'processing'", sr.status, sr.inserted_at),
+          select: {sr.test_run_id, sr.shard_index}
+        )
       end)
       |> Enum.group_by(&elem(&1, 0), &elem(&1, 1))
 

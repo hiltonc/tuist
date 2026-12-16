@@ -38,22 +38,31 @@ SITE=larch
      minis would stop it from remediating a failed ber1 mini.
    - The WAN, once Cogent assigns it: `management.edge.wan.address`,
      `gateway`, `address6` and `gateway6`, and the `bgp` block with the
-     aggregates, `site_prefixes: ["95.130.119.32/28"]` and
+     aggregates, `site_prefixes: ["95.130.119.32/28"]`,
+     `site_prefix_community: "174:990"` and
      `egress.prefix: "95.130.119.32/28"`. `render` then writes larch's
      `bird.conf` and the first edge's static WAN.
    - `contracted_power`: 3000 W from 2026-11-09, 5000 W from 2027-05-09 and
-     6000 W from 2027-08-09, and `power_budget: {chain_amps: 11.5,
+     6000 W from 2027-08-09, and `power_budget: {chain_amps: 8,
      other_watts: 600}`. NTT caps the rack at 6 kW and the dual-PSU gear
      draws about 0.6 kW, so the minis stop taking new runner VMs above 2.4 kW,
-     4.4 kW and 5.4 kW at the three steps, or above 11.5 A on either chain.
+     4.4 kW and 5.4 kW at the three steps, or above 8 A on either chain
+     (NTT's rails at Berlin 1 are C13 only, 10 A, fed with C14-to-C19 cords).
 2. **The range can be served from two sites.** Do this before larch's BGP
    session first comes up, or ber1's replies start landing at larch:
    - Create RIPE route objects and ROAs for AS218377 for 95.130.119.16/28
-     and 95.130.119.32/28.
-   - Get Cogent's written confirmation that they accept /28s from us tagged
-     NO_EXPORT on both sessions.
-   - Deploy ber1's `site_prefixes`.
-   - Check Cogent's looking glass for `95.130.119.16/28` behind AS218377.
+     and 95.130.119.32/28, each ROA at max length 28. Leave the /24's ROA at
+     max length 24. Until then both /28s are RPKI `invalid_length`.
+   - Get Cogent's written acceptance (an ICB through eu-support) of both
+     /28s on both sessions, ber1's and larch's, tagged 174:990. Cogent's
+     customer filters stop at "le 24", and its guide refuses an announcement
+     carrying a community off its list, NO_EXPORT included.
+   - Deploy ber1's `site_prefixes`. The new `bird.conf` restarts each edge's
+     static pod in turn, which moves the WAN address and the BGP sessions
+     between the edges, so deploy it when the rack is quiet.
+   - Check Cogent's looking glass, from a router other than ber1's, for
+     `95.130.119.16/28` behind AS218377 with the /24 still beside it, and
+     that RIPE RIS does not see the /28 (it stays inside AS174).
 3. **Merge in this order:**
    1. Edge ZTP (#14728), and the operator's fix that keeps ARP on the
       edges' ToR management port (#14748).
@@ -66,8 +75,8 @@ SITE=larch
       provisioning (#14765), before the site's WAN address goes into the site
       file.
 
-   Paste `infra/tailscale/acls.json` into the admin console after the site
-   PR. Production's deploy and `omada-deployment.yml` then run a
+   Approve the Tailnet policy apply for the site PR's change to
+   `infra/tailscale/acls.json`. Production's deploy and `omada-deployment.yml` then run a
    `rack-edge-larch` release with no node yet.
 4. **The ToRs are factory-reset and sealed.** Reset the bench unit
    (`larch-tor-a`) and pack the second one (`larch-tor-b`). Each
@@ -75,6 +84,11 @@ SITE=larch
 5. **Goods-in tickets** are open in NTT's portal for every shipment, and
    every box is labelled with rack, U position and device name.
 6. **Print** `cables/larch.md` and the elevation.
+   Before leaving for the DC, `mise run rack:fleet --site <site> ready` lists
+   every gap in item 1 that larch's visits found one at a time: power, the
+   ToRs' and power cards' MACs, the first edge's TPM check code, the boot
+   server and the minis' tailnet SSH grants. Go once it says the site is
+   ready to rack.
 
 ## On the day (hands-on), network first
 

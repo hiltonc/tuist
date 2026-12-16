@@ -1,7 +1,9 @@
 defmodule Tuist.Tests.Workers.ProcessXcresultWorker do
   @moduledoc """
   Oban worker that parses an uploaded xcresult archive and writes the
-  structured test run.
+  structured test run: it hands the parsed run to `IngestTestReportWorker`,
+  whose `:test_reports` queue the web nodes run, unless the run's coverage
+  was read off the bundle into a file only this node has.
 
   In the managed deployment the `:process_xcresult` queue only runs on
   external macOS xcresult-processor pods (`TUIST_XCRESULT_PROCESSOR_MODE=true`),
@@ -29,12 +31,13 @@ defmodule Tuist.Tests.Workers.ProcessXcresultWorker do
     ]
 
   alias Tuist.Environment
-  alias Tuist.FeatureFlags
   alias Tuist.Processor.XCResultProcessor
+  alias Tuist.Processor.XCResultTempDirs
   alias Tuist.Projects
   alias Tuist.Storage
   alias Tuist.Tests
   alias Tuist.Tests.Workers.BroadcastTestCreatedWorker
+  alias Tuist.Tests.Workers.IngestTestReportWorker
   alias Tuist.Tests.XcresultProcessing
 
   require Logger
@@ -46,12 +49,13 @@ defmodule Tuist.Tests.Workers.ProcessXcresultWorker do
 
   # Failures a retry cannot change: either the uploaded archive itself is
   # broken (a CLI-side mistake — xcodebuild never populated the bundle, or
-  # the upload was a bare `quarantined_tests.json` skeleton), or the run's
+  # the upload was a bare `quarantined_tests.json` skeleton) or extracts past
+  # the processor's size limits, or the run's
   # project has been deleted between enqueue and pickup so there is no
   # account to serve the bundle from. Surfacing these as Oban errors lights
   # up Sentry every five attempts for a state a replay cannot fix, so mark
   # the run `failed_processing` once and cancel the job.
-  @unprocessable_input_reasons [:bundle_invalid, :xcresult_not_found, :project_not_found]
+  @unprocessable_input_reasons [:bundle_invalid, :xcresult_not_found, :project_not_found, :archive_too_large]
 
   # A parse timeout is the one failure that costs a worker slot the full
   # NIF deadline (10 minutes) before it reports anything, so it is also the
@@ -75,6 +79,22 @@ defmodule Tuist.Tests.Workers.ProcessXcresultWorker do
   @parse_timeout_attempts 2
   @parse_timeout_backoff_seconds 900
 
+  # Nothing else bounds a job: the download, the archive extraction and the
+  # writes have no overall deadline, and the parse only bounds itself. A job
+  # still running at Lifeline's `rescue_after` (30 minutes, config/runtime.exs)
+  # is put back while its first copy keeps its slot, so another processor runs
+  # it too. On 2026-11-12 five bundles from one project went round both
+  # processors that way for over two hours, holding five of each one's six
+  # slots, and the processor a rollout replaced could never drain:
+  # `Tuist.XcresultDrain` waits for the queue's running jobs, and
+  # tart-kubelet waits for the drain.
+  # Timing the job out below Lifeline frees the slot, records the attempt, and
+  # bounds that drain. A timed-out job is retried once like a parse timeout.
+  @job_timeout to_timeout(minute: 25)
+
+  @impl Oban.Worker
+  def timeout(_job), do: @job_timeout
+
   @impl Oban.Worker
   def perform(%Oban.Job{args: %{"test_run_id" => test_run_id}} = job) do
     OpenTelemetry.Tracer.with_span "xcresult.process" do
@@ -87,7 +107,19 @@ defmodule Tuist.Tests.Workers.ProcessXcresultWorker do
     finalize_failed_processing(args)
   end
 
-  defp perform_job(%Oban.Job{
+  defp perform_job(%Oban.Job{args: args, errors: errors} = job) do
+    if job_timeouts(errors) >= @parse_timeout_attempts do
+      Logger.error(
+        "Cancelling xcresult for test run #{args["test_run_id"]}: the job timed out on #{job_timeouts(errors)} attempts"
+      )
+
+      cancel_as_failed(args, :job_timeout)
+    else
+      process_job(job)
+    end
+  end
+
+  defp process_job(%Oban.Job{
          args: %{"test_run_id" => test_run_id, "storage_key" => storage_key} = args,
          attempt: attempt
        }) do
@@ -96,10 +128,7 @@ defmodule Tuist.Tests.Workers.ProcessXcresultWorker do
         parsed_data = merge_stress_repetitions(parsed_data, test_run_id, args)
 
         try do
-          case replace_test_run(parsed_data, args) do
-            :ok -> complete_processing(args)
-            {:error, reason} -> handle_processing_error(args, attempt, reason)
-          end
+          persist(parsed_data, args, attempt)
         after
           # The coverage the parser streamed to disk is ours once the run is written.
           if is_binary(parsed_data["coverage_path"]), do: File.rm(parsed_data["coverage_path"])
@@ -124,9 +153,18 @@ defmodule Tuist.Tests.Workers.ProcessXcresultWorker do
     end
   end
 
+  defp persist(parsed_data, args, attempt) do
+    case replace_test_run(parsed_data, args) do
+      :ok -> complete_processing(args)
+      # `IngestTestReportWorker` broadcasts and comments once it writes the run.
+      :handed_off -> :ok
+      {:error, reason} -> handle_processing_error(args, attempt, reason)
+    end
+  end
+
   @impl Oban.Worker
   def backoff(%Oban.Job{errors: errors} = job) do
-    if parse_timeout?(errors) do
+    if parse_timeout?(errors) or job_timeout?(List.last(errors || [])) do
       @parse_timeout_backoff_seconds
     else
       processing_backoff(job)
@@ -158,6 +196,13 @@ defmodule Tuist.Tests.Workers.ProcessXcresultWorker do
   end
 
   defp parse_timeout?(_errors), do: false
+
+  # Oban records a job it killed at `timeout/1` as an `Oban.TimeoutError`.
+  defp job_timeouts(errors) when is_list(errors), do: Enum.count(errors, &job_timeout?/1)
+  defp job_timeouts(_errors), do: 0
+
+  defp job_timeout?(%{"error" => error}) when is_binary(error), do: String.contains?(error, "Oban.TimeoutError")
+  defp job_timeout?(_error), do: false
 
   defp complete_processing(args) do
     # The run just finished on this (isolated, non-clustered) processor
@@ -238,8 +283,10 @@ defmodule Tuist.Tests.Workers.ProcessXcresultWorker do
     with {:ok, account} <- storage_account(args["project_id"]) do
       # Attempts and revisions of one shard may run concurrently, as may
       # duplicate jobs during rolling upgrades. Local files are per invocation,
-      # never protected by Oban uniqueness or the canonical run identity.
-      temp_path = Path.join(System.tmp_dir!(), "xcresult_#{test_run_id}_#{Ecto.UUID.generate()}.zip")
+      # never protected by Oban uniqueness or the canonical run identity. The
+      # directory is swept if Oban kills the job before its cleanup runs.
+      download_dir = XCResultTempDirs.create!()
+      temp_path = Path.join(download_dir, "xcresult_#{test_run_id}_#{Ecto.UUID.generate()}.zip")
 
       try do
         download =
@@ -249,18 +296,18 @@ defmodule Tuist.Tests.Workers.ProcessXcresultWorker do
 
         case download do
           {:ok, _} ->
-            XCResultProcessor.process_local(temp_path, processor_options(test_run_id, args, account))
+            XCResultProcessor.process_local(temp_path, processor_options(test_run_id, args))
 
           {:error, _} = error ->
             error
         end
       after
-        File.rm(temp_path)
+        XCResultTempDirs.remove(download_dir)
       end
     end
   end
 
-  defp processor_options(test_run_id, args, account) do
+  defp processor_options(test_run_id, args) do
     [
       test_run_id: test_run_id,
       source_test_run_id: Map.get(args, "source_test_run_id") || test_run_id,
@@ -271,7 +318,7 @@ defmodule Tuist.Tests.Workers.ProcessXcresultWorker do
       account_handle: args["account_handle"],
       project_handle: args["project_handle"],
       s3_bucket: Environment.s3_bucket_name(),
-      read_coverage: Map.get(args, "reporting_version", 0) != 1 and FeatureFlags.xcode_coverage_enabled?(account)
+      read_coverage: Map.get(args, "reporting_version", 0) != 1
     ]
   end
 
@@ -303,14 +350,15 @@ defmodule Tuist.Tests.Workers.ProcessXcresultWorker do
 
   defp parse_stress_bundle(test_run_id, storage_key, args) do
     with {:ok, account} <- storage_account(args["project_id"]) do
-      temp_path = Path.join(System.tmp_dir!(), "xcresult_stress_#{test_run_id}_#{System.unique_integer([:positive])}.zip")
+      download_dir = XCResultTempDirs.create!()
+      temp_path = Path.join(download_dir, "xcresult_stress_#{test_run_id}_#{System.unique_integer([:positive])}.zip")
 
       try do
         case Storage.download_to_file(storage_key, temp_path, account) do
           {:ok, _} ->
             opts =
               test_run_id
-              |> processor_options(args, account)
+              |> processor_options(args)
               |> Keyword.put(:artifact, :stress)
               |> Keyword.put(:read_coverage, false)
 
@@ -320,7 +368,7 @@ defmodule Tuist.Tests.Workers.ProcessXcresultWorker do
             error
         end
       after
-        File.rm(temp_path)
+        XCResultTempDirs.remove(download_dir)
       end
     end
   end
@@ -427,13 +475,17 @@ defmodule Tuist.Tests.Workers.ProcessXcresultWorker do
   end
 
   defp storage_account(project_id) do
+    with {:ok, project} <- project(project_id), do: {:ok, project.account}
+  end
+
+  defp project(project_id) do
     case Projects.get_project_by_id(project_id) do
       nil ->
         {:error, :project_not_found}
 
       project ->
         Tuist.Observability.set_selection(%{selected_project: project})
-        {:ok, project.account}
+        {:ok, project}
     end
   end
 
@@ -458,24 +510,76 @@ defmodule Tuist.Tests.Workers.ProcessXcresultWorker do
         run_destinations: normalize_run_destinations(parsed_data["run_destinations"] || []),
         run_errors: parsed_data["errors"] || [],
         execution_mode: parsed_data["execution_mode"] || Map.get(args, "execution_mode"),
-        coverage_evidence: parsed_data["coverage_evidence"],
-        xcode_coverage: coverage_attrs(parsed_data)
+        coverage_evidence: coverage_evidence(args, parsed_data),
+        coverage_paths: coverage_paths(args, parsed_data),
+        xcode_coverage: coverage_attrs(parsed_data, args)
       })
 
+    # The parse and the attachments need this Mac; the write doesn't. It goes to
+    # `IngestTestReportWorker` on `:test_reports`, which the web nodes run, as a Mix
+    # report's does, so a large run's test case runs and evidence don't hold a
+    # processor slot. Coverage the parser read off the bundle (clients that left the
+    # bundle's report to the server) is a file on this Mac, so that run is written here.
+    write(attrs, args)
+  end
+
+  defp write(%{xcode_coverage: nil} = attrs, args), do: hand_off(attrs, args)
+
+  defp write(attrs, _args) do
     case Tests.create_test(attrs) do
       {:ok, _} -> :ok
       error -> error
     end
   end
 
+  defp hand_off(attrs, args) do
+    with {:ok, project} <- project(args["project_id"]),
+         :ok <-
+           IngestTestReportWorker.accept(project, attrs,
+             report_id: report_id(args),
+             vcs_comment_params: Map.get(args, "vcs_comment_params"),
+             failed_processing: Map.drop(args, ["vcs_comment_params", "coverage_evidence"])
+           ) do
+      :handed_off
+    end
+  end
+
+  # Shards are written into one run, so the report is named after the shard's own
+  # upload, and each attempt and revision of it, as this job is unique on them.
+  defp report_id(%{"shard_index" => shard_index} = args) when is_integer(shard_index) do
+    Enum.join(
+      [args["source_test_run_id"] || args["test_run_id"], args["shard_attempt"] || 0, args["shard_report_revision"] || 0],
+      "-"
+    )
+  end
+
+  defp report_id(args), do: args["test_run_id"]
+
+  # Clients that upload the run's evidence name it with the report, and the bundle no
+  # longer carries it; older clients' bundles do.
+  defp coverage_evidence(%{"coverage_evidence" => %{"storage_key" => key} = evidence}, _parsed_data)
+       when is_binary(key) do
+    Map.reject(
+      %{storage_key: key, overlapped_tests: evidence["overlapped_tests"] || [], status: evidence["status"]},
+      fn {_key, value} -> is_nil(value) end
+    )
+  end
+
+  defp coverage_evidence(_args, parsed_data), do: parsed_data["coverage_evidence"]
+
+  # The project's coverage paths: the ones the run's request sent with its coverage
+  # block, or for a bundle whose evidence the client left in it, the ones its
+  # manifest records. Neither (older clients) scopes nothing.
+  defp coverage_paths(args, parsed_data), do: Map.get(args, "coverage_paths") || parsed_data["coverage_paths"]
+
   # The parser streams a bundle's coverage to a file (`coverage_path`) rather than
   # returning it whole; `Tuist.Tests.Coverage.rows/2` reads it lazily from there.
   # Without the file there is no coverage.
-  defp coverage_attrs(%{"coverage_path" => path} = parsed_data) when is_binary(path) do
-    %{path: path, partial: parsed_data["coverage_partial"] || false}
+  defp coverage_attrs(%{"coverage_path" => path} = parsed_data, args) when is_binary(path) do
+    %{path: path, partial: parsed_data["coverage_partial"] || false, paths: coverage_paths(args, parsed_data) || []}
   end
 
-  defp coverage_attrs(_parsed_data), do: nil
+  defp coverage_attrs(_parsed_data, _args), do: nil
 
   # A runner error empties the module list without the run having passed: a target
   # whose `.xctest` cannot be loaded, or a UI-test runner that cannot launch, is

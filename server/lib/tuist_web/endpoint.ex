@@ -5,6 +5,7 @@ defmodule TuistWeb.Endpoint do
   # The session will be stored in the cookie and signed,
   # this means its contents can be read but not tampered with.
   # Set :encryption_salt if you would also like to encrypt it.
+  alias Tuist.Kura.AnalyticsSigning
   alias TuistWeb.CodeReloader
   alias TuistWeb.Plugs.GitHubWebhookLoggingPlug
   alias TuistWeb.Plugs.MarketingStaticAssetObservabilityPlug
@@ -20,7 +21,7 @@ defmodule TuistWeb.Endpoint do
   # invalid CSRF token. Dev derives the name from the port to give each
   # server its own cookie; every other environment keeps `_tuist_key`.
   @session_options [
-    store: :cookie,
+    store: TuistWeb.BrowserSession,
     key: Application.compile_env(:tuist, :session_cookie_key, "_tuist_key"),
     signing_salt: "tmgjS63H",
     same_site: "Lax",
@@ -28,26 +29,22 @@ defmodule TuistWeb.Endpoint do
   ]
 
   socket "/live", Phoenix.LiveView.Socket,
-    websocket: [connect_info: [:user_agent, session: @session_options]],
+    # Join replies carry a view's whole rendered page (hundreds of KB). Unlike
+    # HTTP responses, websocket frames are not compressed unless the socket
+    # negotiates permessage-deflate, and on long round trips the uncompressed
+    # reply costs several extra round trips per navigation.
+    websocket: [compress: true, connect_info: [:user_agent, session: @session_options]],
     longpoll: [connect_info: [session: @session_options]]
 
   socket "/socket", TuistWeb.Socket,
     websocket: true,
     longpoll: false
 
-  # `auth_token` must be a socket option: Phoenix overwrites a transport-level
-  # value with it, which left every native connection without its bearer.
-  socket "/jams/socket", TuistWeb.JamsSocket,
-    auth_token: true,
-    websocket: true,
-    longpoll: false
-
-  socket "/threads/socket", TuistWeb.JamsSocket,
-    auth_token: true,
-    websocket: true,
-    longpoll: false
-
   plug TuistWeb.Plugs.DrainingPlug
+
+  # Static responses halt the pipeline too, so detect before serving assets.
+  plug Plug.RequestId
+  plug TuistWeb.Plugs.ThreatIndicatorPlug
 
   # Serve at "/" the static files from "priv/static" directory.
   #
@@ -65,7 +62,8 @@ defmodule TuistWeb.Endpoint do
     from: :tuist,
     gzip: true,
     cache_control_for_etags: "public, max-age=0, must-revalidate",
-    only: TuistWeb.static_paths()
+    only: TuistWeb.static_paths(),
+    only_matching: TuistWeb.static_path_prefixes()
 
   # Code reloading can be explicitly enabled under the
   # :code_reloader configuration of your endpoint.
@@ -80,7 +78,6 @@ defmodule TuistWeb.Endpoint do
     param_key: "request_logger",
     cookie_key: "request_logger"
 
-  plug Plug.RequestId
   plug TuistCommon.OtelRequestIdPlug
   plug Plug.Telemetry, event_prefix: [:phoenix, :endpoint], log: false
   plug TuistCommon.RequestLoggerPlug
@@ -115,52 +112,52 @@ defmodule TuistWeb.Endpoint do
   plug WebhookPlug,
     at: "/webhooks/cache",
     handler: TuistWeb.Webhooks.CacheController,
-    secret: {Tuist.Environment, :cache_api_key, []},
+    secret: &AnalyticsSigning.webhook_secrets/1,
     signature_header: "x-cache-signature"
 
   plug WebhookPlug,
     at: "/webhooks/gradle-cache",
     handler: TuistWeb.Webhooks.GradleCacheController,
-    secret: {Tuist.Environment, :cache_api_key, []},
+    secret: &AnalyticsSigning.webhook_secrets/1,
     signature_header: "x-cache-signature"
 
   plug WebhookPlug,
     at: "/webhooks/reapi-cache",
     handler: TuistWeb.Webhooks.ReapiCacheController,
-    secret: {Tuist.Environment, :cache_api_key, []},
+    secret: &AnalyticsSigning.webhook_secrets/1,
     signature_header: "x-cache-signature"
 
   plug WebhookPlug,
     at: "/webhooks/bazel-invocations",
     handler: TuistWeb.Webhooks.BazelInvocationsController,
-    secret: {Tuist.Environment, :cache_api_key, []},
+    secret: &AnalyticsSigning.webhook_secrets/1,
     signature_header: "x-cache-signature"
 
   plug WebhookPlug,
     at: "/webhooks/bazel-actions/batch",
     handler: BazelActionsController,
-    secret: {Tuist.Environment, :cache_api_key, []},
+    secret: &AnalyticsSigning.webhook_secrets/1,
     signature_header: "x-cache-signature",
     body_length: 12_000_000
 
   plug WebhookPlug,
     at: "/webhooks/bazel-actions",
     handler: BazelActionsController,
-    secret: {Tuist.Environment, :cache_api_key, []},
+    secret: &AnalyticsSigning.webhook_secrets/1,
     signature_header: "x-cache-signature",
     body_length: 512_000
 
   plug WebhookPlug,
     at: "/webhooks/bazel-profiles",
     handler: TuistWeb.Webhooks.BazelProfilesController,
-    secret: {Tuist.Environment, :cache_api_key, []},
+    secret: &AnalyticsSigning.webhook_secrets/1,
     signature_header: "x-cache-signature",
     body_length: 45_000_000
 
   plug WebhookPlug,
     at: "/webhooks/bazel-test-artifacts",
     handler: TuistWeb.Webhooks.BazelTestArtifactsController,
-    secret: {Tuist.Environment, :cache_api_key, []},
+    secret: &AnalyticsSigning.webhook_secrets/1,
     signature_header: "x-cache-signature",
     body_length: 512_000
 
@@ -171,11 +168,18 @@ defmodule TuistWeb.Endpoint do
   # The /api/runs endpoint can receive large payloads (files, cacheable_tasks, cas_outputs)
   # for projects with thousands of files. 50MB should accommodate most projects.
   # TODO: Consider streaming large arrays instead of loading everything into memory.
-  plug Plug.Parsers,
-    parsers: [:urlencoded, :multipart, :json],
+  # Decoding dense JSON takes about 2.5M heap words per MB, so the heap limit
+  # admits a 50MB body; the default (4M words) would refuse bodies above 2MB.
+  # A compressed body inflates past 1MB only for an authenticated request
+  # (see `TuistWeb.Plugs.DeflateBodyReader`), and bodies past 1MB share a
+  # per-node budget while they are parsed (see `TuistWeb.LargeBodyLimiter`).
+  plug TuistWeb.Plugs.BoundedParsersPlug,
+    parsers: [:urlencoded, :multipart, {:json, max_parse_heap_size: 128_000_000}],
     pass: ["*/*"],
     json_decoder: Phoenix.json_library(),
-    body_reader: {TuistWeb.Plugs.DeflateBodyReader, :read_body, []},
+    body_reader:
+      {TuistWeb.Plugs.DeflateBodyReader, :read_body,
+       [[anonymous_inflated_length: 1_000_000, large_body_limiter: TuistWeb.LargeBodyLimiter]]},
     length: 50_000_000
 
   plug Plug.MethodOverride
@@ -185,13 +189,9 @@ defmodule TuistWeb.Endpoint do
 
   # Sentry only scrubs password, passwd and secret parameters by default.
   # Authenticator and single-use recovery codes are second-factor credentials,
-  # `token` carries credentials such as Claude subscription tokens, and MCP tool
-  # `arguments` can carry them at any depth of a JSON-RPC body.
-  @sentry_scrubbed_body_keys ["mfa_code", "token", "arguments"]
-
-  # Private conversations and Ship approvals must not become error-report data.
-  def scrub_sentry_body(%{path_info: ["api", "accounts", _handle, collection | _]})
-      when collection in ["jams", "threads"], do: %{}
+  # `token` and `api_key` carry subscription and organization credentials, and
+  # MCP tool `arguments` can carry them at any depth of a JSON-RPC body.
+  @sentry_scrubbed_body_keys ["mfa_code", "token", "api_key", "arguments"]
 
   def scrub_sentry_body(conn) do
     conn

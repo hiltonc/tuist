@@ -9,6 +9,32 @@ defmodule TuistWeb.UserLoginLiveTest do
   alias Tuist.Environment
 
   describe "Log in page" do
+    test "carries the campaign on every link that continues a sign-up", %{conn: conn} do
+      for provider <- [:github, :google, :okta, :apple] do
+        stub(Environment, :"#{provider}_oauth_configured?", fn -> true end)
+        stub(Environment, :"#{provider}_auth_enabled?", fn -> true end)
+      end
+
+      {:ok, _lv, html} = live(conn, ~p"/users/log_in?utm_source=x&utm_campaign=launch&from_page=/cache")
+
+      hrefs =
+        html
+        |> Floki.parse_document!()
+        |> Floki.attribute("a[href]", "href")
+        |> Enum.filter(
+          &(String.starts_with?(&1, "/users/auth/") or URI.parse(&1).path in ["/users/register", "/users/log_in/sso"])
+        )
+
+      assert MapSet.new(hrefs, &URI.parse(&1).path) ==
+               MapSet.new(~w(/users/auth/github /users/auth/google /users/auth/apple /users/register /users/log_in/sso))
+
+      for href <- hrefs do
+        assert %{"utm_source" => "x", "utm_campaign" => "launch", "from_page" => "/cache"} =
+                 URI.decode_query(URI.parse(href).query || ""),
+               "#{href} drops the campaign"
+      end
+    end
+
     test "renders log in page", %{conn: conn} do
       {:ok, _lv, html} = live(conn, ~p"/users/log_in")
 
@@ -46,9 +72,11 @@ defmodule TuistWeb.UserLoginLiveTest do
     test "renders SSO button if Okta is configured", %{conn: conn} do
       stub(Environment, :okta_oauth_configured?, fn -> true end)
       stub(Environment, :tuist_hosted?, fn -> false end)
-      {:ok, _lv, html} = live(conn, ~p"/users/log_in")
+      {:ok, lv, html} = live(conn, ~p"/users/log_in")
 
       assert html =~ "SSO"
+      assert has_element?(lv, "[data-part='authentication-methods'] #passkey-login")
+      assert has_element?(lv, "[data-part='authentication-methods'] [data-part='sso']")
     end
 
     test "does not render SSO button if Okta is not configured and not tuist hosted", %{
@@ -102,9 +130,11 @@ defmodule TuistWeb.UserLoginLiveTest do
 
       assert has_element?(
                lv,
-               "#login_form ~ #passkey-login[hidden] > .noora-line-divider + button",
+               "#passkey-login[hidden] > button",
                "Log in with a passkey"
              )
+
+      assert has_element?(lv, "[data-part='oauth-providers'] #passkey-login")
     end
 
     test "hides the password form and sign-up link when email auth is disabled", %{conn: conn} do

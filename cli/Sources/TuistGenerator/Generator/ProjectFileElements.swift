@@ -177,6 +177,17 @@ class ProjectFileElements {
 
         fileElements.formUnion(storekitFiles)
 
+        // Add the .xctestplan files. Generated plans are written as side effects after the project,
+        // so without a file element they never appear in the navigator even though the scheme
+        // references them. Plans inside a buildable folder are already surfaced by that folder.
+        let testPlanFiles = project.schemes.flatMap { scheme -> [AbsolutePath] in
+            (scheme.testAction?.testPlans ?? []).map(\.path)
+        }
+        .filter { planPath in !buildableFolderPaths.contains { planPath.isDescendant(of: $0) } }
+        .map { GroupFileElement.file(path: $0, group: project.filesGroup) }
+
+        fileElements.formUnion(testPlanFiles)
+
         // Add the .gpx files if needed. GPS Exchange files must be added to the
         // project/workspace so that the scheme can correctly reference them.
         // In case the configuration already contains such file, we should avoid adding it twice
@@ -223,8 +234,6 @@ class ProjectFileElements {
         var files = Set<AbsolutePath>()
         files.formUnion(target.sources.map(\.path))
         files.formUnion(target.playgrounds)
-        files.formUnion(target.coreDataModels.map(\.path))
-        files.formUnion(target.coreDataModels.flatMap(\.versions))
 
         if let headers = target.headers, headers.sourceLayout == nil {
             files.formUnion(headers.public)
@@ -269,6 +278,11 @@ class ProjectFileElements {
             }
             return GroupFileElement.file(path: path, group: target.filesGroup)
         })
+        // Core Data models need their version group even inside a header tree: like SwiftPM's PIF builder, the module
+        // (for code generation) and its resource bundle share one reference to the model.
+        //   - https://github.com/swiftlang/swift-package-manager/blob/main/Sources/SwiftBuildSupport/PackagePIFProjectBuilder.swift#L300-L314
+        let coreDataPaths = target.coreDataModels.flatMap { [$0.path] + $0.versions }
+        elements.formUnion(coreDataPaths.map { GroupFileElement.file(path: $0, group: target.filesGroup) })
         elements.formUnion(
             target.resources.resources.map {
                 GroupFileElement($0, group: target.filesGroup)

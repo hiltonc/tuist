@@ -58,10 +58,13 @@ defmodule Tuist.Accounts.AccountToken do
     "account:cache:write",
     "account:members:read",
     "account:members:write",
+    "account:pulse:write",
     "account:registry:read",
     "account:registry:write",
+    "account:remote_builds:write",
     "account:runners:read",
     "account:runners:write",
+    "account:sandboxes:write",
     "project:previews:read",
     "project:previews:write",
     "project:admin:read",
@@ -89,6 +92,7 @@ defmodule Tuist.Accounts.AccountToken do
   @primary_key {:id, UUIDv7, autogenerate: true}
   schema "account_tokens" do
     field :encrypted_token_hash, :string
+    field :token_digest, :binary, redact: true
     field :scopes, {:array, :string}
     field :name, :string
     field :expires_at, :utc_datetime
@@ -132,6 +136,7 @@ defmodule Tuist.Accounts.AccountToken do
       :account_id,
       :created_by_account_id,
       :encrypted_token_hash,
+      :token_digest,
       :scopes,
       :name,
       :expires_at,

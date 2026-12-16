@@ -1,11 +1,13 @@
 import FileSystem
 import FileSystemTesting
 import Foundation
+import TestCoverageAttribution
 import Testing
 import TuistProcess
 import TuistTestSupport
 @testable import TuistCargoCommand
 
+@Suite(.coverageAttribution)
 struct CargoTestReportTests {
     private let targets = [
         CargoTestTarget(
@@ -60,6 +62,41 @@ struct CargoTestReportTests {
         #expect(cases.allSatisfy { $0["duration"] as? Int == 0 })
     }
 
+    @Test func reportsTheTimesTheRunnerPrintsForTestsItRanOneProcessEach() throws {
+        let report = try #require(read(summary("""
+        test a::slow ... ok <1.250s>
+        test a::fast ... FAILED <0.004s>
+        test b::only ... ok <0.031s>
+        test b::instant ... ok <0.000s>
+        test b::untimed ... ok
+        test b::ignored ... ignored, flaky
+        """, passed: 4, failed: 1, ignored: 1), """
+             Running unittests src/lib.rs (target/debug/deps/store-0123456789abcdef)
+        """))
+        #expect(report.modules[0]["duration"] as? Int == 250)
+        let cases = try #require(report.modules[0]["test_cases"] as? [[String: Any]])
+        #expect(cases.map { $0["name"] as? String } == ["slow", "fast", "only", "instant", "untimed", "ignored"])
+        #expect(cases.map { $0["duration"] as? Int } == [1250, 4, 31, 1, 0, 0])
+        let suites = try #require(report.modules[0]["test_suites"] as? [[String: Any]])
+        #expect(suites.map { $0["name"] as? String } == ["a", "b"])
+        #expect(suites.map { $0["duration"] as? Int } == [1254, 32])
+    }
+
+    @Test func runDurationIsTheWallTimeOfBinariesThatRanAtOnce() throws {
+        let report = try #require(read(
+            summary("test unit ... ok", passed: 1) + summary("test api ... ok", passed: 1),
+            """
+                 Running unittests src/lib.rs (target/debug/deps/store-0123456789abcdef)
+                 Running tests/api.rs (target/debug/deps/api-0123456789abcdef)
+            """
+        ))
+        #expect(report.duration == 500)
+        let overlapping = report.ran(for: 0.3)
+        #expect(overlapping.duration == 300)
+        #expect(overlapping.modules.map { $0["duration"] as? Int } == [250, 250])
+        #expect(report.ran(for: 2).duration == 2000)
+    }
+
     @Test(arguments: [("ok", 1, 0, 0), ("FAILED", 0, 1, 0), ("ignored", 0, 0, 1)])
     func validatesSummariesWithOnlyOneOutcome(status: String, passed: Int, failed: Int, ignored: Int) throws {
         let report = try #require(read(
@@ -108,6 +145,24 @@ struct CargoTestReportTests {
         #expect(cases[3]["name"] as? String == "src/lib.rs - store (line 14)")
         #expect(cases.allSatisfy { $0["test_suite_name"] as? String == "doctests" })
         #expect(report.modules[1]["duration"] as? Int == 500)
+    }
+
+    /// A selection that kept only an `#[ignore]` test still runs the crate's doctests, which write no profile, so the
+    /// run executed nothing instrumented and its commit gets the empty partial coverage block.
+    @Test func doctestsAndIgnoredTestsAreNotInstrumentedRuns() throws {
+        let output = summary("test tests::slow ... ignored", passed: 0, ignored: 1)
+            + summary("test src/lib.rs - store (line 2) ... ok", passed: 1)
+        let report = try #require(read(output, """
+             Running unittests src/lib.rs (target/debug/deps/store-0123456789abcdef)
+           Doc-tests store
+        """))
+        #expect(CargoCoverage.instrumentedRuns(modules: report.modules) == 0)
+
+        let ran = try #require(read(
+            summary("test tests::unit ... ok", passed: 1),
+            "Running unittests src/lib.rs (target/debug/deps/store-0123456789abcdef)"
+        ))
+        #expect(CargoCoverage.instrumentedRuns(modules: ran.modules) == 1)
     }
 
     @Test func normalizesCompileOnlyDoctestNames() throws {
@@ -188,6 +243,102 @@ struct CargoTestReportTests {
         #expect(report.modules[0]["name"] as? String == "store::doctest/store")
     }
 
+    @Test func readsFailuresWhoseCapturedOutputHoldsTheBinarysOwnChildRun() throws {
+        // A test that reruns its own binary as a child (`--exact`) and fails prints the child's libtest run in its
+        // captured output, before the binary's own summary.
+        let child = """
+        running 1 test
+        test tests::spawns ... FAILED
+
+        failures:
+
+        failures:
+            tests::spawns
+
+        test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 1 filtered out; finished in 0.00s
+        """
+        let lib = """
+        running 2 tests
+        test tests::passes ... ok
+        test tests::spawns ... FAILED
+
+        failures:
+
+        ---- tests::spawns stdout ----
+        \(child)
+
+        failures:
+            tests::spawns
+
+        test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.50s
+
+        """
+        let headings = """
+        Running unittests src/lib.rs (target/debug/deps/store-0123456789abcdef)
+        Running tests/api.rs (target/debug/deps/api-0123456789abcdef)
+        """
+        let report = try #require(read(lib + summary("test reads ... ok", passed: 1), headings))
+        #expect(report.modules.map { $0["name"] as? String } == ["store", "store::api"])
+        let cases = try #require(report.modules[0]["test_cases"] as? [[String: Any]])
+        #expect(cases.map { $0["name"] as? String } == ["passes", "spawns"])
+        #expect(cases.map { $0["status"] as? String } == ["success", "failure"])
+        #expect(report.duration == 750)
+        // Without the binary's own summary, the child's never stands in for it.
+        let ownTail = try #require(lib.range(of: "\nfailures:\n    tests::spawns\n\ntest result: FAILED. 1"))
+        let truncated = String(lib[..<ownTail.lowerBound])
+        #expect(read(truncated, headings) == nil)
+    }
+
+    @Test func readsBinariesWhoseTestsLetAChildRunThroughWhileListing() throws {
+        let heading = "Running unittests src/lib.rs (target/debug/deps/store-0123456789abcdef)"
+        // A passing test's child run, inherited by the runner's replay: libtest flushes the child's `test <name> ... `
+        // only with its result, so the runner took that line as the test's own and passed the rest through.
+        let replayed = summary("""
+        test tests::passes ... ok
+
+        running 1 test
+        ok
+
+        test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 0.01s
+
+        test tests::spawns ... ok
+        """, passed: 2)
+        // Plain libtest: the child's whole run, among the binary's own lines.
+        let interleaved = summary("""
+        test tests::passes ... ok
+
+        running 1 test
+        test tests::spawns ... ok
+
+        test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 0.01s
+
+        test tests::spawns ... ok
+        """, passed: 2)
+        for output in [replayed, interleaved] {
+            let report = try #require(read(output, heading))
+            let cases = try #require(report.modules[0]["test_cases"] as? [[String: Any]])
+            #expect(cases.map { $0["name"] as? String } == ["passes", "spawns"])
+            #expect(cases.map { $0["status"] as? String } == ["success", "success"])
+            #expect(report.duration == 250)
+        }
+
+        let headings = heading + "\nRunning tests/api.rs (target/debug/deps/api-0123456789abcdef)"
+        // A binary that stopped before its summary, followed by the next binary's run.
+        #expect(read("running 2 tests\ntest tests::passes ... ok\n" + summary("test reads ... ok", passed: 1), headings) == nil)
+        // A line of the binary's own printed inside the child's run is never counted, so its summary doesn't match.
+        #expect(read(summary("""
+        test tests::passes ... ok
+
+        running 1 test
+        test tests::other ... ok
+        test tests::spawns ... ok
+
+        test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 2 filtered out; finished in 0.01s
+
+        test tests::spawns ... ok
+        """, passed: 3), heading) == nil)
+    }
+
     @Test func rejectsIncompleteMismatchedAndDuplicateResults() {
         let heading = "Running unittests src/lib.rs (target/debug/deps/store-0123456789abcdef)"
         #expect(read("running 2 tests\ntest one ... ok\n", heading) == nil)
@@ -233,6 +384,68 @@ struct CargoTestReportTests {
             stdout: Data(output.utf8), stderr: Data("Doc-tests one\nDoc-tests two\nDoc-tests three\n".utf8),
             targets: libraries, directory: "/workspace"
         ) == nil)
+    }
+
+    @Test(.inTemporaryDirectory) func attributesSameNamedTargetsOfAWorkspaceByTheirBinariesPackage() throws {
+        let directory = try #require(FileSystem.temporaryTestDirectory).pathString
+        // ripgrep: `grep-matcher` and `ripgrep` both build `tests/tests.rs` as `integration`.
+        let targets = [("grep-matcher", "\(directory)/crates/matcher"), ("ripgrep", directory)].map { package, root in
+            CargoTestTarget(
+                module: "\(package)::integration", name: "integration", source: "\(root)/tests/tests.rs", isLibrary: false,
+                packageDirectory: root, workspaceRoot: directory
+            )
+        }
+        let output = summary("test matches ... ok", passed: 1) + summary("test searches ... ok", passed: 1)
+        func modules(_ errors: String) -> [String?]? {
+            CargoTestReport.read(stdout: Data(output.utf8), stderr: Data(errors.utf8), targets: targets, directory: directory)?
+                .modules.map { $0["name"] as? String }
+        }
+        // Cargo 1.100 builds each unit in `build/<package>/<hash>/out`.
+        #expect(modules("""
+             Running tests/tests.rs (target/debug/build/ripgrep/fedcba9876543210/out/integration-fedcba9876543210)
+             Running tests/tests.rs (target/debug/build/grep-matcher/0123456789abcdef/out/integration-0123456789abcdef)
+        """) == ["ripgrep::integration", "grep-matcher::integration"])
+        // Earlier versions put both in `deps`, and each unit's fingerprint in `.fingerprint/<package>-<hash>`.
+        let legacy = """
+             Running tests/tests.rs (target/debug/deps/integration-0123456789abcdef)
+             Running tests/tests.rs (target/debug/deps/integration-fedcba9876543210)
+        """
+        #expect(modules(legacy) == nil)
+        for unit in ["grep-matcher-0123456789abcdef", "ripgrep-fedcba9876543210"] {
+            try FileManager.default.createDirectory(
+                atPath: "\(directory)/target/debug/.fingerprint/\(unit)", withIntermediateDirectories: true
+            )
+        }
+        #expect(modules(legacy) == ["grep-matcher::integration", "ripgrep::integration"])
+    }
+
+    @Test func attributesMergedDoctestsOfSeveralWorkspacePackagesByTheirFiles() throws {
+        // ripgrep's doctests: rustdoc prints a package's unmerged doctests, its merged ones, then one footer, and a
+        // package without doctests an empty summary and no footer. By position alone, `grep_pcre2` could take
+        // `grep_cli`'s merged summary and `grep_printer` the empty one; Cargo names each doctest by its file relative
+        // to the workspace root, which says whose it is.
+        let packages = ["globset", "grep", "grep-cli", "grep-pcre2", "grep-printer"]
+        let libraries = packages.map { package in
+            CargoTestTarget(
+                module: package, name: package.replacingOccurrences(of: "-", with: "_"),
+                source: "/w/crates/\(package)/src/lib.rs", isLibrary: true, packageDirectory: "/w/crates/\(package)",
+                workspaceRoot: "/w"
+            )
+        }
+        let footer = "all doctests ran in 0.12s; merged doctests compilation took 0.12s\n"
+        let output = summary("test crates/globset/src/lib.rs - escape (line 1123) ... ok", passed: 1) + footer
+            + summary("", passed: 0)
+            + summary("test crates/grep-cli/src/lib.rs - (line 51) ... ignored", passed: 0, ignored: 1)
+            + summary("test crates/grep-cli/src/lib.rs - is_tty (line 80) ... ok", passed: 1) + footer
+            + summary("", passed: 0)
+            + summary("test crates/grep-printer/src/lib.rs - (line 30) ... ok", passed: 1) + footer
+        let headings = packages.map { "Doc-tests \($0.replacingOccurrences(of: "-", with: "_"))" }.joined(separator: "\n")
+        let report = try #require(CargoTestReport.read(
+            stdout: Data(output.utf8), stderr: Data(headings.utf8), targets: libraries, directory: "/w/crates/grep-cli"
+        ))
+        #expect(report.modules.map { ($0["test_cases"] as? [[String: Any]])?.count } == [1, 0, 2, 0, 1])
+        #expect(report.modules.map { $0["name"] as? String } == packages
+            .map { "\($0)::doctest/\($0.replacingOccurrences(of: "-", with: "_"))" })
     }
 
     @Test func leavesNonstandardHarnessesAndNonexecutingCommandsAlone() {

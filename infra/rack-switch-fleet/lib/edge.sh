@@ -68,7 +68,66 @@ fleet_edge_check() {
   fleet_edge_check_rack_caches "$site_file" || return 1
   fleet_edge_check_wan "$site_file" || return 1
   fleet_edge_check_tor_management "$site_file" || return 1
+  fleet_edge_check_sites "$site_file" || return 1
   fleet_edge_check_power "$site_file"
+}
+
+# A site's IPv4 networks, one "<kind> <name> <network>" per line. `internal`
+# ones (machines, management, provisioning and each ToR's management link) are
+# routed from the tailnet or reached from it through the edges, so two sites
+# never share one; the VRRP link is the same on every site and never leaves
+# it. `own` ones (site prefixes and the egress block) are the site's alone on
+# the internet. `shared` ones are the aggregates it announces.
+fleet_site_networks() {
+  local site_file="$1" kind name address
+  while IFS=$'\x1f' read -r kind name address; do
+    [ -n "$address" ] || continue
+    echo "$kind $name $(fleet_network "$address")"
+  done < <(jq -r '
+    .management as $m |
+    [
+      ["internal", "machines", ($m.edge.machines.gateway // "")],
+      ["internal", "management", ($m.prefix // "")],
+      ["internal", "provisioning", ($m.edge.provisioning // "")],
+      (.nodes[]? | select(.tor_management) | ["internal", "\(.name)-tor-management", .tor_management.address]),
+      ($m.edge.wan.bgp.site_prefixes // [] | .[] | ["own", "site-prefix", .]),
+      ["own", "egress", ($m.edge.wan.egress.prefix // "")],
+      ($m.edge.wan.bgp.prefixes // [] | .[] | select(contains(":") | not) | ["shared", "prefix", .])
+    ] | .[] | map(tostring) | join("\u001f")' "$site_file")
+}
+
+# The site against every other site defined beside it: no internal network or
+# block of its own may overlap another site's, and a site that announces an
+# aggregate another site announces too has to name its egress as a site
+# prefix, or the upstream may deliver its replies to the other site, whose
+# edge drops them. Copies of a site made by the tests (a file whose name is
+# not its `site`) are not sites, on either side of the comparison.
+fleet_edge_check_sites() {
+  local site_file="$1" site other other_site bad="" kind name network okind oname onetwork has_site_prefixes
+  site="$(jq -r '.site' "$site_file")"
+  [ "$site" = "$(basename "$site_file" .json)" ] || return 0
+  has_site_prefixes="$(jq -r '.management.edge.wan.bgp.site_prefixes // [] | length' "$site_file")"
+  for other in "$(dirname "$site_file")"/*.json; do
+    other_site="$(jq -r '.site // ""' "$other" 2>/dev/null)"
+    if [ "$other_site" != "$(basename "$other" .json)" ] || [ "$other_site" = "$site" ]; then continue; fi
+    while read -r kind name network; do
+      while read -r okind oname onetwork; do
+        fleet_prefixes_overlap "$network" "$onetwork" || continue
+        if [ "$kind" = internal ] && [ "$okind" = internal ]; then
+          bad="${bad:+$bad$'\n'}$site's $name network $network overlaps $other_site's $oname network $onetwork"
+        elif [ "$kind" = own ] && [ "$okind" = own ]; then
+          bad="${bad:+$bad$'\n'}$site's $name $network overlaps $other_site's $oname $onetwork; each site's egress is its own"
+        elif [ "$kind" = shared ] && [ "$okind" = shared ] && [ "$has_site_prefixes" = 0 ] && jq -e '.management.edge.wan.egress' "$site_file" >/dev/null; then
+          bad="${bad:+$bad$'\n'}$site and $other_site both announce $network, so $site needs management.edge.wan.bgp.site_prefixes covering its egress"
+        fi
+      done < <(fleet_site_networks "$other")
+    done < <(fleet_site_networks "$site_file")
+  done
+  if [ -n "$bad" ]; then
+    echo "error: the site collides with another site:" >&2
+    printf '  %s\n' "$bad" | sort -u >&2
+    return 1
+  fi
 }
 
 # Whether the management VLAN rides the edges' uplinks rather than a port of
@@ -108,17 +167,26 @@ fleet_edge_check_wan() {
     return 1
   fi
 }
-
 # The site's own prefixes and the AS that announces them over the WAN, when it
 # has them: the site's ASN and the upstream's, and each prefix as a network
 # with no host bits. An IPv4 prefix needs the WAN's IPv4 address and an IPv6
-# one its IPv6 address, which the sessions run from. Prints what is wrong.
+# one its IPv6 address, which the sessions run from. A site prefix is an IPv4
+# block inside one of them that only this site serves (its egress), announced
+# to the upstream tagged with `site_prefix_community`, the upstream's own
+# community for keeping a route inside its AS: with two sites announcing the
+# same aggregate, it is what makes the upstream deliver the replies to the
+# site that sent them. Cogent drops an announcement carrying a community off
+# its published list, which does not include NO_EXPORT, so the community is
+# the upstream's to name (174:990 at Cogent). An IPv6 block the size of a site
+# is routable on its own, so it is one of the prefixes instead. Prints what is
+# wrong.
 fleet_edge_check_bgp() {
-  local site_file="$1" address="$2" address6="$3" asn peer_asn prefix
-  local -a prefixes
+  local site_file="$1" address="$2" address6="$3" asn peer_asn prefix community
+  local -a prefixes site_prefixes
   jq -e '.management.edge.wan.bgp' "$site_file" >/dev/null 2>&1 || return 0
-  IFS=$'\x1f' read -r asn peer_asn < <(jq -r '.management.edge.wan.bgp as $b | [($b.asn // ""), ($b.peer_asn // "")] | map(tostring) | join("\u001f")' "$site_file")
+  IFS=$'\x1f' read -r asn peer_asn community < <(jq -r '.management.edge.wan.bgp as $b | [($b.asn // ""), ($b.peer_asn // ""), ($b.site_prefix_community // "")] | map(tostring) | join("\u001f")' "$site_file")
   mapfile -t prefixes < <(jq -r '.management.edge.wan.bgp.prefixes // [] | .[] | tostring' "$site_file")
+  mapfile -t site_prefixes < <(jq -r '.management.edge.wan.bgp.site_prefixes // [] | .[] | tostring' "$site_file")
   if [ -z "$address" ]; then
     echo "management.edge.wan.bgp needs the WAN's address, which its sessions run from"
     return 0
@@ -147,6 +215,22 @@ fleet_edge_check_bgp() {
       return 0
     fi
   done
+  for prefix in "${site_prefixes[@]}"; do
+    if [[ "$prefix" == *:* ]]; then
+      echo "management.edge.wan.bgp.site_prefixes '$prefix' is IPv6; an IPv6 block one site serves is routable on its own, so it goes in prefixes"
+      return 0
+    elif ! [[ "$prefix" =~ ^[0-9.]+/([0-9]|[12][0-9]|3[0-2])$ ]] || ! fleet_is_ipv4 "${prefix%/*}" || [ "$(fleet_network "$prefix")" != "$prefix" ]; then
+      echo "management.edge.wan.bgp.site_prefixes '$prefix' is not an IPv4 network with its prefix length"
+      return 0
+    elif ! fleet_prefix_inside_any "$prefix" "${prefixes[@]}"; then
+      echo "management.edge.wan.bgp.site_prefixes '$prefix' is not inside an IPv4 prefix management.edge.wan.bgp announces"
+      return 0
+    fi
+  done
+  if [ "${#site_prefixes[@]}" -gt 0 ] && { ! [[ "$community" =~ ^(0|[1-9][0-9]{0,4}):(0|[1-9][0-9]{0,4})$ ]] || (( ${community%:*} > 65535 || ${community#*:} > 65535 )); }; then
+    echo "management.edge.wan.bgp.site_prefix_community '$community' is not a community 'asn:value' of two 16-bit numbers; site_prefixes need the one the upstream documents for keeping a route inside its AS"
+    return 0
+  fi
 }
 
 # Where the site's Mac minis go out from, when not the WAN address: a block of
@@ -154,25 +238,26 @@ fleet_edge_check_bgp() {
 # time, the minis that do. Without nodes, every Mac mini does. Prints what is
 # wrong.
 fleet_edge_check_egress() {
-  local site_file="$1" prefix announced node found
-  local -a nodes minis
+  local site_file="$1" prefix node
+  local -a nodes minis announced
   jq -e '.management.edge.wan.egress' "$site_file" >/dev/null 2>&1 || return 0
   prefix="$(jq -r '.management.edge.wan.egress.prefix // ""' "$site_file")"
   if ! [[ "$prefix" =~ ^[0-9.]+/([0-9]|[12][0-9]|3[0-2])$ ]] || ! fleet_is_ipv4 "${prefix%/*}" || [ "$(fleet_network "$prefix")" != "$prefix" ]; then
     echo "management.edge.wan.egress.prefix '$prefix' is not an IPv4 network with its prefix length"
     return 0
   fi
-  found=""
-  while read -r announced; do
-    [ -n "$announced" ] || continue
-    if (( $(fleet_prefix_length "$prefix") >= $(fleet_prefix_length "$announced") )) &&
-      [ "$(fleet_network "${prefix%/*}/${announced#*/}")" = "$announced" ]; then
-      found=1
+  mapfile -t announced < <(jq -r '.management.edge.wan.bgp.site_prefixes // [] | .[]' "$site_file")
+  if [ "${#announced[@]}" -gt 0 ]; then
+    if ! fleet_prefix_inside_any "$prefix" "${announced[@]}"; then
+      echo "management.edge.wan.egress.prefix '$prefix' is not inside one of management.edge.wan.bgp.site_prefixes, so its replies could be delivered to another site announcing the same prefix"
+      return 0
     fi
-  done < <(jq -r '.management.edge.wan.bgp.prefixes // [] | .[] | select(contains(":") | not)' "$site_file")
-  if [ -z "$found" ]; then
-    echo "management.edge.wan.egress.prefix '$prefix' is not inside an IPv4 prefix management.edge.wan.bgp announces"
-    return 0
+  else
+    mapfile -t announced < <(jq -r '.management.edge.wan.bgp.prefixes // [] | .[] | select(contains(":") | not)' "$site_file")
+    if ! fleet_prefix_inside_any "$prefix" "${announced[@]}"; then
+      echo "management.edge.wan.egress.prefix '$prefix' is not inside an IPv4 prefix management.edge.wan.bgp announces"
+      return 0
+    fi
   fi
   mapfile -t nodes < <(jq -r '.management.edge.wan.egress.nodes // [] | .[] | tostring' "$site_file")
   [ "${#nodes[@]}" -gt 0 ] || return 0
@@ -199,6 +284,39 @@ fleet_prefix_range() {
     $(( last >> 24 & 255 )) $(( last >> 16 & 255 )) $(( last >> 8 & 255 )) $(( last & 255 ))
 }
 
+# The first and last address of an IPv4 network as integers, space separated:
+# 95.130.119.16/28 is 1602385680 1602385695.
+fleet_prefix_bounds() {
+  local prefix="$1" bits octets value i
+  bits="$(fleet_prefix_length "$prefix")"
+  IFS=. read -r -a octets <<<"${prefix%/*}"
+  value=0
+  for i in 0 1 2 3; do value=$(( (value << 8) | octets[i] )); done
+  value=$(( value & ~((1 << (32 - bits)) - 1) & 0xffffffff ))
+  echo "$value $(( value | ((1 << (32 - bits)) - 1) ))"
+}
+
+# Whether two IPv4 networks share an address.
+fleet_prefixes_overlap() {
+  local a_first a_last b_first b_last
+  read -r a_first a_last <<<"$(fleet_prefix_bounds "$1")"
+  read -r b_first b_last <<<"$(fleet_prefix_bounds "$2")"
+  (( a_first <= b_last && b_first <= a_last ))
+}
+
+# Whether an IPv4 network lies inside any of the others (IPv6 ones are skipped).
+fleet_prefix_inside_any() {
+  local prefix="$1" outer first last outer_first outer_last
+  shift
+  read -r first last <<<"$(fleet_prefix_bounds "$prefix")"
+  for outer in "$@"; do
+    [[ -n "$outer" && "$outer" != *:* ]] || continue
+    read -r outer_first outer_last <<<"$(fleet_prefix_bounds "$outer")"
+    (( outer_first <= first && last <= outer_last )) && return 0
+  done
+  return 1
+}
+
 # The site's BIRD configuration, when it announces prefixes of its own: one
 # session per address family to the WAN's upstream, from the WAN address. Both
 # edges run it, and only the master holds that address, so only the master's
@@ -215,14 +333,19 @@ fleet_prefix_range() {
 # upstream delivers to it is dropped by tuist_rack_wan. Of what the upstream
 # sends, the default route is kept and nothing goes into the node's routes:
 # the node's default through the WAN is keepalived's.
+# A site's own blocks inside the shared aggregate (`site_prefixes`) are
+# announced beside it tagged `site_prefix_community`, so the upstream routes
+# them to this site while the rest of the internet sees only the aggregate,
+# from every site that is up.
 fleet_edge_bgp() {
-  local site_file="$1" address gateway address6 gateway6 asn peer_asn prefix family
-  local -a prefixes
+  local site_file="$1" address gateway address6 gateway6 asn peer_asn community prefix family
+  local -a prefixes site_prefixes
   fleet_edge_check "$site_file" || return 1
-  IFS=$'\x1f' read -r address gateway address6 gateway6 asn peer_asn < <(jq -r '.management.edge.wan as $w | [
-      $w.address, $w.gateway, ($w.address6 // ""), ($w.gateway6 // ""), $w.bgp.asn, $w.bgp.peer_asn
+  IFS=$'\x1f' read -r address gateway address6 gateway6 asn peer_asn community < <(jq -r '.management.edge.wan as $w | [
+      $w.address, $w.gateway, ($w.address6 // ""), ($w.gateway6 // ""), $w.bgp.asn, $w.bgp.peer_asn, ($w.bgp.site_prefix_community // "")
     ] | map(tostring) | join("\u001f")' "$site_file")
   mapfile -t prefixes < <(jq -r '.management.edge.wan.bgp.prefixes[]' "$site_file")
+  mapfile -t site_prefixes < <(jq -r '.management.edge.wan.bgp.site_prefixes // [] | .[]' "$site_file")
   cat <<CONF
 # generated by rack:fleet render from infra/rack-switch-fleet/sites/$(basename "$site_file")
 log stderr all;
@@ -232,13 +355,23 @@ protocol device {
 }
 CONF
   for family in 4 6; do
-    local routes="" peer local_address
+    local routes="" peer local_address export="    export where proto = \"originate$family\";"
     for prefix in "${prefixes[@]}"; do
       if { [ "$family" = 6 ] && [[ "$prefix" == *:* ]]; } || { [ "$family" = 4 ] && [[ "$prefix" != *:* ]]; }; then
         routes+="  route $prefix blackhole;"$'\n'
       fi
     done
     [ -n "$routes" ] || continue
+    if [ "$family" = 4 ] && [ "${#site_prefixes[@]}" -gt 0 ]; then
+      for prefix in "${site_prefixes[@]}"; do routes+="  route $prefix blackhole;"$'\n'; done
+      local set
+      set="$(IFS=,; echo "${site_prefixes[*]}")"
+      export="    export filter {
+      if proto != \"originate4\" then reject;
+      if net ~ [ ${set//,/, } ] then bgp_community.add((${community%:*}, ${community#*:}));
+      accept;
+    };"
+    fi
     if [ "$family" = 4 ]; then
       peer="$gateway" local_address="${address%/*}"
     else
@@ -262,7 +395,7 @@ protocol bgp upstream$family {
       reject;
     };
     import limit 10 action block;
-    export where proto = "originate$family";
+${export}
   };
 }
 CONF
@@ -402,33 +535,45 @@ fleet_edge_check_machines() {
   fi
 }
 
-# What the minis reach on their own segment, beside the edges: the rack's
-# cache gateways (rackFleet.vmCacheGatewayCIDRs, which their VMs may reach)
-# and its VM image caches (rackFleet.imageCache.nodes, which their hosts pull
-# from). Each has to be a storage node of this site that is in the rack, at
-# the address its RackLinuxHost reserves, or the minis would be pointed at an
-# address nothing answers on.
+# What the minis reach beside the edges: the rack's cache gateways
+# (rackFleet.vmCacheGatewayCIDRs, which their VMs may reach) and its VM image
+# caches (rackFleet.imageCache.nodes, which their hosts pull from). Both lists
+# are one for every rack host, so each entry has to be a storage node of a
+# rack site (this one or one of rackFleet.sites) that is in the rack, at the
+# address its RackLinuxHost reserves, or the minis would be pointed at an
+# address nothing answers on. An image cache may instead be at its node's
+# tailnet address (100.64.0.0/10), which every site's hosts reach before the
+# sites' segments are routed to each other; the repo does not record that
+# address, so only its range is checked.
 fleet_edge_check_rack_caches() {
-  local site_file="$1" values="${2:-}" storage linux bad="" node address cidr
+  local site_file="$1" values="${2:-}" storage linux bad="" node address cidr other_site other
   [ -n "$values" ] || values="$(fleet_rack_values "$site_file")" || return 1
   [ -f "$values" ] || return 0
-  # The caches are rackFleet's, which serves one site: another site's are not
-  # this one's to check.
+  # The caches are rackFleet's, which the site it names checks: another
+  # site's run would check the same lists again.
   [ "$(yq -r '.rackFleet.site // ""' "$values" 2>/dev/null)" = "$(jq -r '.site' "$site_file")" ] || return 0
   storage="$(jq -c '[.nodes[]? | select(.role == "storage" and .status != "planned") | .name]' "$site_file")"
+  for other_site in $(yq -r '.rackFleet.sites // {} | keys | .[]' "$values" 2>/dev/null); do
+    for other in "$FLEET_ROOT"/sites/*.json; do
+      [ "$(jq -r '.site' "$other")" = "$other_site" ] || continue
+      storage="$(jq -c --argjson a "$storage" '$a + [.nodes[]? | select(.role == "storage" and .status != "planned") | .name] | unique' "$other")"
+    done
+  done
   linux="$(yq -o=json '[.rackLinuxFleet.hosts[]? | {"key": .hostname, "value": (.address // "")}] | from_entries' "$values" 2>/dev/null)" || linux=''
   [ -n "$linux" ] || linux='{}'
   while IFS=$'\t' read -r node address; do
     [ -n "$node" ] || continue
     if [ "$(jq -r --arg n "$node" 'index($n) != null' <<<"$storage")" != true ]; then
-      bad="${bad:+$bad$'\n'}the image cache on $node is not on a storage node of this site that is in the rack"
+      bad="${bad:+$bad$'\n'}the image cache on $node is not on a storage node of a rack site that is in the rack"
+    elif [[ "$address" =~ ^100\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\.[0-9]+\.[0-9]+$ ]]; then
+      :
     elif [ "$(jq -r --arg n "$node" '.[$n] // ""' <<<"$linux")" != "$address" ]; then
       bad="${bad:+$bad$'\n'}the image cache on $node is at $address, but its RackLinuxHost is at $(jq -r --arg n "$node" '.[$n] // "no address"' <<<"$linux")"
     fi
   done < <(yq -r '.rackFleet.imageCache.nodes[]? | [.name, (.address // "")] | @tsv' "$values" 2>/dev/null)
   for cidr in $(yq -r '.rackFleet.vmCacheGatewayCIDRs[]?' "$values" 2>/dev/null); do
     if [ "${cidr#*/}" != 32 ] || [ -z "$(jq -r --argjson storage "$storage" --arg a "${cidr%/*}" 'to_entries[] | select(.value == $a and (.key as $k | $storage | index($k) != null)) | .key' <<<"$linux")" ]; then
-      bad="${bad:+$bad$'\n'}cache gateway $cidr is not the address of a storage node of this site that is in the rack"
+      bad="${bad:+$bad$'\n'}cache gateway $cidr is not the address of a storage node of a rack site that is in the rack"
     fi
   done
   if [ -n "$bad" ]; then
@@ -726,6 +871,19 @@ SCRIPT
     power_nat="    iifname \"tailscale0\" oifname \"$interface\" ip daddr { $power } masquerade"
     power_clamp="    oifname \"tailscale0\" ip saddr { $power } tcp flags & (syn | rst) == syn tcp option maxseg size set rt mtu"
   fi
+  # A preinstalled installer asks the boot server at the address its image was
+  # written with, the env's (rackLinuxFleet.boot.address), before the
+  # internet's. At a site whose provisioning address is another one,
+  # management.edge.boot_alias names that address, and the edge translates it
+  # to its own, where the site's boot server listens.
+  local boot_alias boot_dnat=""
+  boot_alias="$(jq -r '.management.edge.boot_alias // ""' "$site_file")"
+  if [ -n "$boot_alias" ]; then
+    boot_dnat="  chain prerouting {
+    type nat hook prerouting priority dstnat;
+    iifname \"$interface\" ip saddr $(fleet_network "$provisioning") ip daddr $boot_alias dnat to ${provisioning%/*}
+  }"
+  fi
   # The SG3452's DHCP client (firmware 1.30) sets the broadcast flag and then
   # ignores broadcast replies, so the netdev table addresses each known
   # switch's replies to its MAC, matched on the client hardware address in the
@@ -735,7 +893,8 @@ nft -f - <<'NFT'
 table ip tuist_mgmt_path
 delete table ip tuist_mgmt_path
 table ip tuist_mgmt_path {
-  chain postrouting {
+${boot_dnat:+$boot_dnat
+}  chain postrouting {
     type nat hook postrouting priority srcnat;
     oifname "tailscale0" ip saddr { $sources } masquerade
 ${power_nat:+$power_nat
@@ -760,7 +919,7 @@ SCRIPT
 }
 SCRIPT
   [ -n "$machines_vlan" ] && fleet_edge_machines_filter "$site_file"
-  [ -n "$wan_vlan" ] && fleet_edge_wan_filter
+  [ -n "$wan_vlan" ] && fleet_edge_wan_filter "$site_file"
   echo NFT
 }
 
@@ -804,8 +963,23 @@ SCRIPT
 # are the ones the edge translated itself: the cluster ports of the site's
 # cluster-network hosts, from the cluster's nodes only, which the CAPI
 # operator renders into the edge's node configuration (tuist_cluster_forwards).
+#
+# A BGP segment from the upstream that this edge has no connection for is
+# answered with a reset rather than dropped. After a failover the upstream
+# still holds the session the other edge had from the same WAN address, and
+# its next keepalive reaches this edge. Dropped, the upstream kept that
+# session until its hold timer ran out, and this edge's own came up only then
+# (larch, 2026-11-20 and 2026-11-21: about three minutes without IPv4 BGP).
+# Reset, the upstream closes it at its next keepalive.
 fleet_edge_wan_filter() {
-  cat <<'SCRIPT'
+  local site_file="$1" gateway gateway6 bgp=""
+  IFS=$'\x1f' read -r gateway gateway6 < <(jq -r '.management.edge.wan | select(.bgp != null) |
+    [(.gateway // ""), (.gateway6 // "")] | join("\u001f")' "$site_file")
+  [ -n "$gateway" ] && bgp+="    iifname \"wan0\" ip saddr $gateway tcp sport 179 reject with tcp reset"$'\n'
+  [ -n "$gateway" ] && bgp+="    iifname \"wan0\" ip saddr $gateway tcp dport 179 reject with tcp reset"$'\n'
+  [ -n "$gateway6" ] && bgp+="    iifname \"wan0\" ip6 saddr $gateway6 tcp sport 179 reject with tcp reset"$'\n'
+  [ -n "$gateway6" ] && bgp+="    iifname \"wan0\" ip6 saddr $gateway6 tcp dport 179 reject with tcp reset"$'\n'
+  cat <<SCRIPT
 table inet tuist_rack_wan
 delete table inet tuist_rack_wan
 table inet tuist_rack_wan {
@@ -814,7 +988,7 @@ table inet tuist_rack_wan {
     iifname "wan0" ct state established,related accept
     iifname "wan0" meta l4proto { icmp, ipv6-icmp } accept
     iifname "wan0" udp dport 41641 accept
-    iifname "wan0" drop
+${bgp}    iifname "wan0" drop
   }
   chain forward {
     type filter hook forward priority filter;
@@ -1223,7 +1397,10 @@ SCRIPT
   *) echo "$NODE_NAME provisions no ToR"; exec sleep infinity ;;
 esac
 if [ "${1:-}" = console ]; then
-  exec rack-tor-console -address "$tor_address"
+  # The container's /dev has the console's tty but not udev's
+  # /dev/serial/by-id links, so the default glob never matched. The console
+  # cable is the edge's only USB serial device.
+  exec rack-tor-console -address "$tor_address" -device '/dev/ttyUSB*'
 fi
 ip link set "$interface" up
 ip addr replace "$address" dev "$interface"

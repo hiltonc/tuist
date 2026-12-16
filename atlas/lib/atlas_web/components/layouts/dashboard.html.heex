@@ -1,8 +1,26 @@
 <main class="layout">
-  <AtlasWeb.AccountMenu.headerbar current_user={@current_user} current_path={@current_path} />
-  <.line_divider />
+  <input
+    id="mobile-navigation-toggle"
+    data-part="mobile-navigation-toggle"
+    type="checkbox"
+    aria-label={gettext("Toggle navigation")}
+  />
+  <AtlasWeb.AccountMenu.headerbar
+    current_user={@current_user}
+    current_path={@current_path}
+    mobile_navigation?
+  />
+  <.content_divider />
   <section class="layout__main">
-    <.sidebar>
+    <.sidebar id="dashboard-sidebar">
+      <label
+        for="mobile-navigation-toggle"
+        data-part="mobile-navigation-close"
+        aria-label={gettext("Close navigation")}
+      >
+        <.icon name="close" />
+        <span>{gettext("Navigation")}</span>
+      </label>
       <.sidebar_group
         id="sidebar-overview"
         label={gettext("Overview")}
@@ -64,6 +82,13 @@
             selected={String.starts_with?(@current_path, "/commercial/sales/feature-interests")}
           />
           <.sidebar_item
+            :if={Atlas.Users.has_scope?(@current_user, "accounts:read")}
+            label={gettext("Unverified mail")}
+            icon="mail"
+            navigate={~p"/commercial/sales/unverified-mail"}
+            selected={@current_path == ~p"/commercial/sales/unverified-mail"}
+          />
+          <.sidebar_item
             :if={Atlas.Users.has_scope?(@current_user, "licenses:read")}
             label={gettext("Licenses")}
             icon="lock"
@@ -94,6 +119,12 @@
           default_open={String.starts_with?(@current_path, "/commercial/gtm")}
         >
           <.sidebar_item
+            label={gettext("Acquisition")}
+            icon="filter"
+            navigate={~p"/commercial/gtm/acquisition"}
+            selected={String.starts_with?(@current_path, "/commercial/gtm/acquisition")}
+          />
+          <.sidebar_item
             label={gettext("Content")}
             icon="file_text"
             navigate={~p"/commercial/gtm/content"}
@@ -109,7 +140,23 @@
             label={gettext("Social")}
             icon="message_circle"
             navigate={~p"/commercial/gtm/social"}
-            selected={String.starts_with?(@current_path, "/commercial/gtm/social")}
+            selected={
+              String.starts_with?(@current_path, "/commercial/gtm/social") and
+                not String.starts_with?(@current_path, "/commercial/gtm/social/performance") and
+                not String.starts_with?(@current_path, "/commercial/gtm/social/publishing")
+            }
+          />
+          <.sidebar_item
+            label={gettext("Publishing")}
+            icon="calendar_week"
+            navigate={~p"/commercial/gtm/social/publishing"}
+            selected={String.starts_with?(@current_path, "/commercial/gtm/social/publishing")}
+          />
+          <.sidebar_item
+            label={gettext("Post performance")}
+            icon="chart_column"
+            navigate={~p"/commercial/gtm/social/performance"}
+            selected={String.starts_with?(@current_path, "/commercial/gtm/social/performance")}
           />
         </.sidebar_group>
         <.sidebar_item
@@ -375,6 +422,7 @@
       {@inner_content}
     </div>
   </section>
+  <label for="mobile-navigation-toggle" data-part="mobile-navigation-overlay"></label>
   <.search_palette
     query={@search_palette_query}
     accounts={@search_palette_accounts}

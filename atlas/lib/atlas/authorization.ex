@@ -19,7 +19,7 @@ defmodule Atlas.Authorization do
     "contracts" => "Enterprise contract templates and generation",
     "documents" => "The document library and document downloads",
     "engineering" => "Engineering projects, domains, errors, and postmortems",
-    "feature_flags" => "Tuist feature flag inspection and rollout control",
+    "feature_flags" => "Tuist feature flag, runner concurrency limit and account plan inspection and control",
     "finance" => "Finance transactions, invoices, and reconciliation",
     "gtm" => "GTM opportunities, outreach, and campaigns",
     "inference" => "LLM inference relay tokens, profiles, and providers",
@@ -29,6 +29,7 @@ defmodule Atlas.Authorization do
     "notes" => "Shared Markdown notes",
     "support" => "Customer support threads and messages",
     "time_off_approvals" => "Approve or reject employee holiday requests",
+    "tuist_data" => "Read-only SQL and analytics on the production Tuist databases, credentials included",
     "admin" => "Admin section access (users, roles, identities, sessions, MCP)"
   }
 

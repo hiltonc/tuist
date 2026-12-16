@@ -7,7 +7,7 @@ defmodule TuistWeb.PreviewLiveTest do
 
   alias Tuist.AppBuilds
   alias TuistTestSupport.Fixtures.AppBuildsFixtures
-  alias TuistWeb.Authentication
+  alias TuistTestSupport.Fixtures.ProjectsFixtures
   alias TuistWeb.Errors.NotFoundError
 
   setup %{project: project} do
@@ -233,16 +233,17 @@ defmodule TuistWeb.PreviewLiveTest do
     project: project
   } do
     # Given
-    Authentication.log_out_user(conn)
+    conn = conn |> delete(~p"/users/log_out") |> recycle()
     preview = AppBuildsFixtures.preview_fixture(git_commit_sha: nil, project: project)
     app_build = AppBuildsFixtures.app_build_fixture(preview: preview, type: :app_bundle)
     AppBuilds.update_preview_with_app_build(preview.id, app_build)
 
     # When
-    got = live(conn, ~p"/#{organization.account.name}/#{project.name}/previews/#{preview.id}")
+    path = ~p"/#{organization.account.name}/#{project.name}/previews/#{preview.id}"
+    got = live(conn, path)
 
     # Then
-    assert got == {:error, {:redirect, %{to: "/users/log_in", flash: %{}}}}
+    assert got == {:error, {:redirect, %{to: ~p"/users/log_in?#{%{return_to: path}}", flash: %{}}}}
   end
 
   test "it does not require authenticated user when the preview is :public", %{
@@ -251,7 +252,7 @@ defmodule TuistWeb.PreviewLiveTest do
     project: project
   } do
     # Given
-    Authentication.log_out_user(conn)
+    conn = conn |> delete(~p"/users/log_out") |> recycle()
     preview = AppBuildsFixtures.preview_fixture(project: project, visibility: :public)
     app_build = AppBuildsFixtures.app_build_fixture(preview: preview, type: :ipa)
     AppBuilds.update_preview_with_app_build(preview.id, app_build)
@@ -264,13 +265,86 @@ defmodule TuistWeb.PreviewLiveTest do
     assert has_element?(lv, "#preview-run-button span", "Run")
   end
 
+  test "it requires authenticated user when navigating from a public preview to another project's private preview", %{
+    conn: conn,
+    organization: organization,
+    project: project
+  } do
+    # Given
+    conn = conn |> delete(~p"/users/log_out") |> recycle()
+    public_preview = AppBuildsFixtures.preview_fixture(project: project, visibility: :public)
+
+    AppBuilds.update_preview_with_app_build(
+      public_preview.id,
+      AppBuildsFixtures.app_build_fixture(preview: public_preview)
+    )
+
+    private_project = [visibility: :private] |> ProjectsFixtures.project_fixture() |> Tuist.Repo.preload(:account)
+    private_preview = AppBuildsFixtures.preview_fixture(project: private_project, display_name: "SecretApp")
+
+    AppBuilds.update_preview_with_app_build(
+      private_preview.id,
+      AppBuildsFixtures.app_build_fixture(preview: private_preview, type: :ipa)
+    )
+
+    {:ok, lv, _html} = live(conn, ~p"/#{organization.account.name}/#{project.name}/previews/#{public_preview.id}")
+
+    # When
+    path = ~p"/#{private_project.account.name}/#{private_project.name}/previews/#{private_preview.id}"
+    got = live_redirect(lv, to: path)
+
+    # Then
+    login_path = ~p"/users/log_in?#{%{return_to: path}}"
+    assert {:error, {:redirect, %{to: ^login_path}}} = got
+  end
+
+  test "it requires authenticated user when navigating to a public preview under another project's URL", %{
+    conn: conn,
+    organization: organization,
+    project: project
+  } do
+    # Given
+    conn = conn |> delete(~p"/users/log_out") |> recycle()
+    public_preview = AppBuildsFixtures.preview_fixture(project: project, visibility: :public)
+    private_project = [visibility: :private] |> ProjectsFixtures.project_fixture() |> Tuist.Repo.preload(:account)
+    {:ok, lv, _html} = live(conn, ~p"/#{organization.account.name}/#{project.name}/previews/#{public_preview.id}")
+
+    # When
+    path = ~p"/#{private_project.account.name}/#{private_project.name}/previews/#{public_preview.id}"
+    got = live_redirect(lv, to: path)
+
+    # Then
+    login_path = ~p"/users/log_in?#{%{return_to: path}}"
+    assert {:error, {:redirect, %{to: ^login_path}}} = got
+  end
+
+  test "it does not require authenticated user when navigating from a public preview to another project's public preview",
+       %{conn: conn, organization: organization, project: project} do
+    # Given
+    conn = conn |> delete(~p"/users/log_out") |> recycle()
+    public_preview = AppBuildsFixtures.preview_fixture(project: project, visibility: :public)
+    other_project = [visibility: :private] |> ProjectsFixtures.project_fixture() |> Tuist.Repo.preload(:account)
+
+    other_preview =
+      AppBuildsFixtures.preview_fixture(project: other_project, visibility: :public, display_name: "OtherApp")
+
+    {:ok, lv, _html} = live(conn, ~p"/#{organization.account.name}/#{project.name}/previews/#{public_preview.id}")
+
+    # When
+    got = live_redirect(lv, to: ~p"/#{other_project.account.name}/#{other_project.name}/previews/#{other_preview.id}")
+
+    # Then
+    assert {:ok, _lv, html} = got
+    assert html =~ "OtherApp"
+  end
+
   test "it hides delete button for public preview when logged out", %{
     conn: conn,
     organization: organization,
     project: project
   } do
     # Given
-    Authentication.log_out_user(conn)
+    conn = conn |> delete(~p"/users/log_out") |> recycle()
     preview = AppBuildsFixtures.preview_fixture(project: project, visibility: :public)
     app_build = AppBuildsFixtures.app_build_fixture(preview: preview, type: :ipa)
     AppBuilds.update_preview_with_app_build(preview.id, app_build)

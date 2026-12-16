@@ -3,6 +3,7 @@ import FileSystemTesting
 import Foundation
 import Mockable
 import Path
+import TestCoverageAttribution
 import Testing
 import TuistAlert
 import TuistCache
@@ -12,6 +13,8 @@ import TuistConstants
 import TuistCore
 import TuistEnvironment
 import TuistGenerator
+import TuistLoggerTesting
+import TuistLogging
 import TuistOpener
 import TuistServer
 import TuistSupport
@@ -21,6 +24,7 @@ import XcodeProj
 @testable import TuistLoader
 @testable import TuistTesting
 
+@Suite(.coverageAttribution)
 struct GenerateServiceTests {
     private var subject: GenerateService!
     private var opener: MockOpening!
@@ -338,7 +342,8 @@ struct GenerateServiceTests {
             )
 
             // Then
-            try TuistTest.expectLogs("Total time taken: 0.234s")
+            try TuistTest.expectLogs("Total time taken: 0.234s", at: .info, ==)
+            #expect(Logger.testingLogHandler.collected[.notice, <=].isEmpty)
         }
     }
 
@@ -672,6 +677,7 @@ struct GenerateServiceTests {
 /// Kept separate from `GenerateServiceTests` because combining `MockInstallServicing` and
 /// `MockOpening` in the same struct triggers a Swift Testing struct-destroy crash on parallel
 /// execution. Until that's investigated upstream, the outdated-dependency cases live here.
+@Suite(.coverageAttribution)
 struct GenerateServiceOutdatedDependenciesTests {
     private var subject: GenerateService!
     private var generator: MockGenerating!

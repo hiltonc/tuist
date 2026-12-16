@@ -6,17 +6,30 @@ public struct SandboxCommand: AsyncParsableCommand {
     public static var configuration: CommandConfiguration {
         CommandConfiguration(
             commandName: "sandbox",
-            abstract: "Manage your account's Tuist sandboxes. Requires an account administrator.",
+            abstract: "Manage your account's Tuist sandboxes and run commands in them.",
             subcommands: [
                 SandboxListCommand.self,
                 SandboxShowCommand.self,
                 SandboxAnalyticsCommand.self,
+                SandboxUsageCommand.self,
                 SandboxCreateCommand.self,
                 SandboxExecCommand.self,
+                SandboxSyncCommand.self,
+                SandboxCopyCommand.self,
+                SandboxScreenshotCommand.self,
+                SandboxPortForwardCommand.self,
+                SandboxSSHConfigCommand.self,
+                SandboxExposeCommand.self,
+                SandboxPortsCommand.self,
+                SandboxUnexposeCommand.self,
                 SandboxPauseCommand.self,
                 SandboxResumeCommand.self,
+                SandboxExtendCommand.self,
                 SandboxArchiveCommand.self,
                 SandboxDeleteCommand.self,
+                SandboxPrebuildsCommand.self,
+                SandboxSnapshotsCommand.self,
+                SandboxSettingsCommand.self,
             ]
         )
     }

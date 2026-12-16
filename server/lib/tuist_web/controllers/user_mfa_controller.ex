@@ -52,6 +52,27 @@ defmodule TuistWeb.UserMFAController do
     end
   end
 
+  # Someone asked for a passkey they can't use and who has no authenticator
+  # app signs in without a second factor; organizations that require one then
+  # send them to set up an app.
+  def skip(conn, _params) do
+    case UserMFA.skip_challenge(get_session(conn, :pending_mfa)) do
+      {:ok, session} ->
+        auth =
+          session
+          |> UserMFA.auth_params()
+          |> Map.put("remember_me", if(get_session(conn, :pending_mfa_remember), do: "true", else: "false"))
+
+        Authentication.log_in_user_session(conn, session, auth)
+
+      {:error, :factor_required} ->
+        conn |> put_status(:unauthorized) |> render_challenge(error: nil)
+
+      {:error, _} ->
+        conn |> delete_session(:pending_mfa) |> redirect(to: ~p"/users/log_in")
+    end
+  end
+
   # A passkey assertion answers the challenge instead of a code. Its ceremony
   # token is bound to this browser's pending challenge.
   defp challenge_proof(conn, %{"credential_id" => _} = params) do
@@ -73,7 +94,7 @@ defmodule TuistWeb.UserMFAController do
   defp mfa_purpose(_pending), do: {:mfa, nil}
 
   def show(conn, _params) do
-    redirect(conn, to: ~p"/#{conn.assigns.current_user.account.name}/settings/two-factor-authentication")
+    redirect(conn, to: ~p"/#{conn.assigns.current_user.account.name}/settings/authentication")
   end
 
   def enroll(conn, _params) do
@@ -152,9 +173,7 @@ defmodule TuistWeb.UserMFAController do
     # verified session created in the same transaction as the factor change.
     conn
     |> configure_session(renew: true)
-    |> put_session(:user_token, result.session.token)
-    |> put_session(:live_socket_id, UserToken.live_socket_id(result.session))
-    |> Authentication.delete_remember_me_cookie()
+    |> Authentication.replace_session_token(result.session.token, UserMFA.auth_params(result.session).auth_method)
   end
 
   defp private_response(conn, _opts) do
@@ -168,7 +187,16 @@ defmodule TuistWeb.UserMFAController do
 
       challenge ->
         passkeys? = UserPasskeyController.enabled?() and UserPasskey.list(challenge.user) != []
-        render_page(conn, :challenge, Keyword.merge(assigns, email: challenge.user.email, passkeys?: passkeys?))
+
+        render_page(
+          conn,
+          :challenge,
+          Keyword.merge(assigns,
+            email: challenge.user.email,
+            passkeys?: passkeys?,
+            mfa_code?: UserMFA.enabled?(challenge.user)
+          )
+        )
     end
   end
 
